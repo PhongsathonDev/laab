@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/laab-core",
+    "crates/laab-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+# Keep function names so crash reports are readable; debug info still goes.
+strip = "debuginfo"

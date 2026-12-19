@@ -1,0 +1,10 @@
+[package]
+name = "laab-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Windows GUI for LAAB (GPUI)"
+
+[dependencies]
+anyhow = "1"
+laab-core = { path = "../laab-core" }
