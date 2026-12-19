@@ -7,6 +7,7 @@ description = "Native Windows GUI for LAAB (GPUI)"
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 laab-core = { path = "../laab-core" }

@@ -3,6 +3,7 @@
 mod app;
 mod runtime;
 mod theme;
+mod util;
 mod views;
 
 use anyhow::Result;

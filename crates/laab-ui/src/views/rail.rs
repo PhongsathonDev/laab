@@ -23,6 +23,7 @@ pub enum RailPage {
 
 impl RailPage {
     /// Thai display label for the selected rail section.
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Chats => "แชท",

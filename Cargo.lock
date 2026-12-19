@@ -2998,6 +2998,7 @@ name = "laab-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "gpui",
  "gpui_platform",
  "laab-core",

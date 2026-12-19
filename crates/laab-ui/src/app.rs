@@ -1,15 +1,19 @@
-//! Root GPUI application shell (Phase 5: LoginView + Navigation Rail + placeholders).
+//! Root GPUI application shell (Phase 6: LoginView + Rail + Virtualized ChatList).
+
+use std::rc::Rc;
 
 use gpui::{
     App, AppContext, Context, Entity, FontFallbacks, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use laab_core::events::CoreEvent;
-use laab_core::model::Session;
+use laab_core::model::{Chat, Session};
 use laab_core::service::LaabService;
 
 use crate::runtime::TokioBridge;
 use crate::theme::{Theme, ThemeMode};
+use crate::util::time::list_label;
+use crate::views::chat_list::ChatListView;
 use crate::views::login::{LoginView, is_authenticated_state};
 use crate::views::rail::{RailPage, render_rail, render_rail_menu, unread_badge_count};
 
@@ -33,7 +37,10 @@ pub struct LaabApp {
     pub cache_bytes: Option<u64>,
     pub status_notice: Option<String>,
     pub last_event: Option<String>,
+    pub selected_chat_id: Option<String>,
+    selected_chat: Option<Chat>,
     login_view: Entity<LoginView>,
+    chat_list_view: Entity<ChatListView>,
 }
 
 impl LaabApp {
@@ -53,6 +60,21 @@ impl LaabApp {
             let b = bridge.clone();
             let sess = session.clone();
             cx.new(|cx| LoginView::new(s, b, sess, cx))
+        };
+
+        let my_mid = session.profile.as_ref().map(|p| p.mid.clone());
+        let weak_for_select = weak.clone();
+        let chat_list_view = {
+            let s = service.clone();
+            cx.new(|cx| {
+                let mut view = ChatListView::new(s, my_mid, cx);
+                view.set_on_select(Rc::new(move |chat, _window, cx| {
+                    let _ = weak_for_select.update(cx, |app, cx| {
+                        app.select_chat(chat, cx);
+                    });
+                }));
+                view
+            })
         };
 
         // Forward core events onto the GPUI foreground executor.
@@ -84,7 +106,10 @@ impl LaabApp {
             cache_bytes: None,
             status_notice: None,
             last_event: None,
+            selected_chat_id: None,
+            selected_chat: None,
             login_view,
+            chat_list_view,
         }
     }
 
@@ -95,18 +120,37 @@ impl LaabApp {
             .unwrap_or(0)
     }
 
+    pub fn select_chat(&mut self, chat: Chat, cx: &mut Context<Self>) {
+        self.selected_chat_id = Some(chat.id.clone());
+        self.selected_chat = Some(chat);
+        self.status_notice = None;
+        cx.notify();
+    }
+
     pub fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::Session(session) => {
                 self.last_event = Some(format!("Session({})", session.state));
-                let became_authed =
-                    !is_authenticated_state(&self.session.state) && is_authenticated_state(&session.state);
+                let became_authed = !is_authenticated_state(&self.session.state)
+                    && is_authenticated_state(&session.state);
+                let my_mid = session.profile.as_ref().map(|p| p.mid.clone());
                 self.session = session.clone();
                 if !is_authenticated_state(&session.state) {
                     self.rail_menu_open = false;
+                    self.selected_chat_id = None;
+                    self.selected_chat = None;
+                    self.chat_list_view.update(cx, |view, cx| {
+                        view.set_selected_chat(None, cx);
+                    });
                 }
                 self.login_view.update(cx, |view, cx| {
                     view.set_session(session, cx);
+                });
+                self.chat_list_view.update(cx, |view, cx| {
+                    view.set_my_mid(my_mid);
+                    if became_authed {
+                        view.reload(cx);
+                    }
                 });
                 if became_authed {
                     self.total_unread = Self::compute_total_unread(&self.service);
@@ -115,6 +159,13 @@ impl LaabApp {
             CoreEvent::ChatsChanged => {
                 self.last_event = Some("ChatsChanged".into());
                 self.total_unread = Self::compute_total_unread(&self.service);
+                let updated_selected = self.chat_list_view.update(cx, |view, cx| {
+                    view.reload(cx);
+                    view.selected_chat()
+                });
+                if self.selected_chat_id.is_some() {
+                    self.selected_chat = updated_selected;
+                }
             }
             CoreEvent::BookmarksChanged => {
                 self.last_event = Some("BookmarksChanged".into());
@@ -260,15 +311,44 @@ impl LaabApp {
         Theme::for_mode(self.theme_mode)
     }
 
-    fn render_chat_list_placeholder(&self, theme: Theme) -> impl IntoElement {
-        let heading = match self.active_page {
-            RailPage::Chats => "รายการแชท",
-            RailPage::Bookmarks => "บุ๊กมาร์ก",
-        };
-        let hint = match self.active_page {
-            RailPage::Chats => "รายการแชทจริงจะถูกเพิ่มใน Phase 6",
-            RailPage::Bookmarks => "รายการบุ๊กมาร์กจะถูกเพิ่มใน Phase 11",
-        };
+    fn render_list_pane(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.active_page == RailPage::Bookmarks {
+            return div()
+                .id("chat-list-pane")
+                .w(px(DEFAULT_LIST_WIDTH))
+                .min_w(px(MIN_LIST_WIDTH))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .bg(theme.list)
+                .child(
+                    div()
+                        .h(px(46.0))
+                        .px(px(16.0))
+                        .flex()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.separator)
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary)
+                        .child("บุ๊กมาร์ก"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .p(px(20.0))
+                        .text_size(px(12.5))
+                        .text_color(theme.secondary)
+                        .child("รายการบุ๊กมาร์กจะถูกเพิ่มใน Phase 11"),
+                )
+                .into_any_element();
+        }
+
+        let list_el = self
+            .chat_list_view
+            .update(cx, |view, cx| view.render_themed(theme, cx).into_any_element());
 
         div()
             .id("chat-list-pane")
@@ -276,94 +356,10 @@ impl LaabApp {
             .min_w(px(MIN_LIST_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .flex()
-            .flex_col()
+            .overflow_hidden()
             .bg(theme.list)
-            .child(
-                div()
-                    .h(px(56.0))
-                    .px(px(16.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(theme.separator)
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.primary)
-                            .child(heading),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(theme.line_green)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .child("Phase 5"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .p(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(theme.row_selected)
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.primary)
-                                    .child(format!("แท็บปัจจุบัน: {}", self.active_page.label())),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.secondary)
-                                    .child(hint),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(theme.row_hover)
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.primary)
-                                    .child("สถานะ Core"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.secondary)
-                                    .child(format!(
-                                        "mode: {} | state: {} | unread: {}",
-                                        if self.demo { "demo" } else { "live" },
-                                        self.session.state,
-                                        self.total_unread
-                                    )),
-                            ),
-                    ),
-            )
+            .child(list_el)
+            .into_any_element()
     }
 
     fn render_chat_view_placeholder(
@@ -380,48 +376,108 @@ impl LaabApp {
             .map(|p| p.display_name.as_str())
             .unwrap_or("ผู้ใช้");
 
+        let header_title = self
+            .selected_chat
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "ลาบ — LINE สำหรับ Windows".into());
+        let header_subtitle = match &self.selected_chat {
+            Some(c) => {
+                let kind_label = match c.kind.as_str() {
+                    "group" => "กลุ่ม",
+                    "bot" => "บัญชีทางการ",
+                    _ => "แชทส่วนตัว",
+                };
+                format!("{kind_label} • {} • {}", list_label(c.last_activity), theme.mode.label())
+            }
+            None => format!(
+                "{} • {} • {}",
+                if self.demo { "demo" } else { "live" },
+                theme.mode.label(),
+                last_event
+            ),
+        };
+
         let mut body = div()
             .flex_1()
             .p(px(24.0))
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .self_center()
-                    .px(px(12.0))
-                    .py(px(4.0))
-                    .rounded_full()
-                    .bg(theme.date_chip)
-                    .text_size(px(11.0))
-                    .text_color(theme.chip_text)
-                    .child(format!("เข้าสู่ระบบแล้วในชื่อ {display_name} • Timeline จะมาใน Phase 8")),
-            )
-            .child(
-                div()
-                    .max_w(px(460.0))
-                    .self_start()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(14.0))
-                    .bg(theme.incoming)
-                    .text_size(px(14.0))
-                    .text_color(theme.primary)
-                    .child("แถบนำทางด้านซ้าย (Rail) และหน้า Login/QR พร้อมใช้งานแล้ว"),
-            )
-            .child(
-                div()
-                    .max_w(px(460.0))
-                    .self_end()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(14.0))
-                    .bg(theme.outgoing)
-                    .text_size(px(14.0))
-                    .text_color(theme.outgoing_text)
-                    .child("กดปุ่ม ⋯ มุมซ้ายล่างเพื่อดูขนาด cache, ล้าง cache หรือออกจากระบบ"),
-            );
+            .gap(px(14.0));
+
+        if let Some(chat) = &self.selected_chat {
+            body = body
+                .child(
+                    div()
+                        .self_center()
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(theme.date_chip)
+                        .text_size(px(11.0))
+                        .text_color(theme.chip_text)
+                        .child(format!(
+                            "เลือกแชท: {} ({}) • Timeline จริงจะมาใน Phase 8",
+                            chat.name, chat.id
+                        )),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .self_start()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(14.0))
+                        .bg(theme.incoming)
+                        .text_size(px(14.0))
+                        .text_color(theme.primary)
+                        .child(if chat.preview.is_empty() {
+                            "ยังไม่มีข้อความ".into()
+                        } else {
+                            chat.preview.clone()
+                        }),
+                );
+        } else {
+            body = body
+                .child(
+                    div()
+                        .self_center()
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(theme.date_chip)
+                        .text_size(px(11.0))
+                        .text_color(theme.chip_text)
+                        .child(format!(
+                            "เข้าสู่ระบบแล้วในชื่อ {display_name} • เลือกแชททางซ้ายเพื่อดูรายละเอียด"
+                        )),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .self_start()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(14.0))
+                        .bg(theme.incoming)
+                        .text_size(px(14.0))
+                        .text_color(theme.primary)
+                        .child("รายการแชทแบบ Virtualized และโฟลเดอร์แชทพร้อมใช้งานแล้ว (Phase 6)"),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .self_end()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(14.0))
+                        .bg(theme.outgoing)
+                        .text_size(px(14.0))
+                        .text_color(theme.outgoing_text)
+                        .child("กดปุ่ม + โฟลเดอร์ ด้านบน หรือพิมพ์ค้นหากรองแชทได้ทันที"),
+                );
+        }
 
         if let Some(note) = &self.status_notice {
             body = body.child(
@@ -465,13 +521,13 @@ impl LaabApp {
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.primary)
-                                    .child("ลาบ — LINE สำหรับ Windows"),
+                                    .child(header_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(theme.secondary)
-                                    .child(format!("{} • {}", theme.mode.label(), last_event)),
+                                    .child(header_subtitle),
                             ),
                     )
                     .child(
@@ -511,7 +567,7 @@ impl LaabApp {
                 cx,
             ))
             .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(theme.separator))
-            .child(self.render_chat_list_placeholder(theme))
+            .child(self.render_list_pane(theme, cx))
             .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(theme.separator))
             .child(self.render_chat_view_placeholder(theme, cx));
 
