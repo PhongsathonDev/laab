@@ -3,6 +3,7 @@
 mod app;
 mod runtime;
 mod theme;
+mod views;
 
 use anyhow::Result;
 use gpui::{
