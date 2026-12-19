@@ -53,8 +53,8 @@ fn main() -> Result<()> {
 
         let service = service.clone();
         let bridge = bridge.clone();
-        let open_task = cx.open_window(options, move |_, cx| {
-            cx.new(|cx| LaabApp::new(service, bridge, demo, cx))
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| LaabApp::new(service, bridge, demo, window, cx))
         });
 
         cx.spawn(async move |cx| {

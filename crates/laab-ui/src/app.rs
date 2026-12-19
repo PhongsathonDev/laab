@@ -1,10 +1,10 @@
-//! Root GPUI application shell (Phase 6: LoginView + Rail + Virtualized ChatList).
+//! Root GPUI application shell (Phase 8: LoginView + Rail + ChatList + Virtualized Timeline).
 
 use std::rc::Rc;
 
 use gpui::{
     App, AppContext, Context, Entity, FontFallbacks, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use laab_core::events::CoreEvent;
 use laab_core::model::{Chat, Session};
@@ -13,9 +13,10 @@ use laab_core::service::LaabService;
 use crate::image_cache;
 use crate::runtime::TokioBridge;
 use crate::theme::{Theme, ThemeMode};
-use crate::util::time::list_label;
 use crate::views::chat_list::ChatListView;
+use crate::views::chat_view::ChatView;
 use crate::views::login::{LoginView, is_authenticated_state};
+use crate::views::message_row::{StringCallback, UnitCallback};
 use crate::views::rail::{RailPage, render_rail, render_rail_menu, unread_badge_count};
 
 /// Default chat list column width, matching `MainLayout.tsx`.
@@ -29,6 +30,7 @@ pub const MIN_DETAIL_WIDTH: f32 = 360.0;
 pub struct LaabApp {
     pub service: LaabService,
     pub bridge: TokioBridge,
+    #[allow(dead_code)]
     pub demo: bool,
     pub session: Session,
     pub theme_mode: ThemeMode,
@@ -42,6 +44,7 @@ pub struct LaabApp {
     selected_chat: Option<Chat>,
     login_view: Entity<LoginView>,
     chat_list_view: Entity<ChatListView>,
+    chat_view: Entity<ChatView>,
 }
 
 impl LaabApp {
@@ -49,8 +52,14 @@ impl LaabApp {
         service: LaabService,
         bridge: TokioBridge,
         demo: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.on_window_active_changed(window.is_window_active(), cx);
+        })
+        .detach();
+
         let session = service.session();
         let total_unread = Self::compute_total_unread(&service);
         let rx = service.subscribe_events();
@@ -64,14 +73,30 @@ impl LaabApp {
         };
 
         let my_mid = session.profile.as_ref().map(|p| p.mid.clone());
+        let my_name = session.profile.as_ref().map(|p| p.display_name.clone());
+        let weak_for_notice = weak.clone();
+        let on_notice: StringCallback =
+            Rc::new(move |msg, _window, cx| {
+                let _ = weak_for_notice.update(cx, |app, cx| {
+                    app.notify_status(msg, cx);
+                });
+            });
+        let chat_view = {
+            let s = service.clone();
+            let b = bridge.clone();
+            let mid = my_mid.clone();
+            cx.new(|cx| ChatView::new(s, b, mid, my_name, on_notice, cx))
+        };
+
         let weak_for_select = weak.clone();
         let chat_list_view = {
             let s = service.clone();
             cx.new(|cx| {
                 let mut view = ChatListView::new(s, my_mid, cx);
-                view.set_on_select(Rc::new(move |chat, _window, cx| {
+                view.set_on_select(Rc::new(move |chat, window, cx| {
+                    let window_active = window.is_window_active();
                     let _ = weak_for_select.update(cx, |app, cx| {
-                        app.select_chat(chat, cx);
+                        app.select_chat(chat, window_active, cx);
                     });
                 }));
                 view
@@ -111,6 +136,7 @@ impl LaabApp {
             selected_chat: None,
             login_view,
             chat_list_view,
+            chat_view,
         }
     }
 
@@ -121,11 +147,25 @@ impl LaabApp {
             .unwrap_or(0)
     }
 
-    pub fn select_chat(&mut self, chat: Chat, cx: &mut Context<Self>) {
+    pub fn select_chat(&mut self, chat: Chat, window_active: bool, cx: &mut Context<Self>) {
         self.selected_chat_id = Some(chat.id.clone());
-        self.selected_chat = Some(chat);
+        self.selected_chat = Some(chat.clone());
         self.status_notice = None;
+        self.chat_list_view.update(cx, |view, cx| {
+            view.set_selected_chat(Some(chat.id.clone()), cx);
+        });
+        self.chat_view.update(cx, |view, cx| {
+            view.set_chat(Some(chat), window_active, cx);
+        });
         cx.notify();
+    }
+
+    pub fn on_window_active_changed(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active {
+            self.chat_view.update(cx, |view, cx| {
+                view.mark_active_read(cx);
+            });
+        }
     }
 
     pub fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
@@ -135,6 +175,7 @@ impl LaabApp {
                 let became_authed = !is_authenticated_state(&self.session.state)
                     && is_authenticated_state(&session.state);
                 let my_mid = session.profile.as_ref().map(|p| p.mid.clone());
+                let my_name = session.profile.as_ref().map(|p| p.display_name.clone());
                 self.session = session.clone();
                 if !is_authenticated_state(&session.state) {
                     self.rail_menu_open = false;
@@ -143,9 +184,15 @@ impl LaabApp {
                     self.chat_list_view.update(cx, |view, cx| {
                         view.set_selected_chat(None, cx);
                     });
+                    self.chat_view.update(cx, |view, cx| {
+                        view.set_chat(None, false, cx);
+                    });
                 }
                 self.login_view.update(cx, |view, cx| {
                     view.set_session(session, cx);
+                });
+                self.chat_view.update(cx, |view, cx| {
+                    view.set_identity(my_mid.clone(), my_name, cx);
                 });
                 self.chat_list_view.update(cx, |view, cx| {
                     view.set_my_mid(my_mid);
@@ -165,7 +212,12 @@ impl LaabApp {
                     view.selected_chat()
                 });
                 if self.selected_chat_id.is_some() {
-                    self.selected_chat = updated_selected;
+                    self.selected_chat = updated_selected.clone();
+                    if let Some(chat) = updated_selected {
+                        self.chat_view.update(cx, |view, cx| {
+                            view.update_chat_meta(chat, cx);
+                        });
+                    }
                 }
             }
             CoreEvent::BookmarksChanged => {
@@ -173,15 +225,29 @@ impl LaabApp {
             }
             CoreEvent::MessagesChanged { chat_id } => {
                 self.last_event = Some(format!("MessagesChanged({chat_id})"));
+                self.chat_view.update(cx, |view, cx| {
+                    view.on_messages_changed(&chat_id, cx);
+                });
             }
             CoreEvent::ReadsChanged { chat_id } => {
                 self.last_event = Some(format!("ReadsChanged({chat_id})"));
+                self.chat_view.update(cx, |view, cx| {
+                    view.on_reads_changed(&chat_id, cx);
+                });
             }
             CoreEvent::MembersChanged { chat_id } => {
                 self.last_event = Some(format!("MembersChanged({chat_id})"));
+                self.chat_view.update(cx, |view, cx| {
+                    view.on_members_changed(&chat_id, cx);
+                });
             }
             CoreEvent::OpenChat { chat_id, .. } => {
                 self.last_event = Some(format!("OpenChat({chat_id})"));
+                if let Ok(list) = self.service.list_chats()
+                    && let Some(chat) = list.chats.into_iter().find(|c| c.id == chat_id)
+                {
+                    self.select_chat(chat, true, cx);
+                }
             }
         }
     }
@@ -364,193 +430,24 @@ impl LaabApp {
             .into_any_element()
     }
 
-    fn render_chat_view_placeholder(
-        &self,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let next_mode_label = theme.mode.toggled().label();
-        let last_event = self.last_event.as_deref().unwrap_or("ยังไม่มีอีเวนต์");
-        let display_name = self
-            .session
-            .profile
-            .as_ref()
-            .map(|p| p.display_name.as_str())
-            .unwrap_or("ผู้ใช้");
+    fn render_chat_pane(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak_toggle = cx.entity().downgrade();
+        let on_toggle_theme: UnitCallback = Rc::new(move |_, cx| {
+            let _ = weak_toggle.update(cx, |app, cx| {
+                app.toggle_theme(cx);
+            });
+        });
 
-        let header_title = self
-            .selected_chat
-            .as_ref()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "ลาบ — LINE สำหรับ Windows".into());
-        let header_subtitle = match &self.selected_chat {
-            Some(c) => {
-                let kind_label = match c.kind.as_str() {
-                    "group" => "กลุ่ม",
-                    "bot" => "บัญชีทางการ",
-                    _ => "แชทส่วนตัว",
-                };
-                format!("{kind_label} • {} • {}", list_label(c.last_activity), theme.mode.label())
-            }
-            None => format!(
-                "{} • {} • {}",
-                if self.demo { "demo" } else { "live" },
-                theme.mode.label(),
-                last_event
-            ),
-        };
+        let weak_notice = cx.entity().downgrade();
+        let on_notice: StringCallback =
+            Rc::new(move |msg, _, cx| {
+                let _ = weak_notice.update(cx, |app, cx| {
+                    app.notify_status(msg, cx);
+                });
+            });
 
-        let mut body = div()
-            .flex_1()
-            .p(px(24.0))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(14.0));
-
-        if let Some(chat) = &self.selected_chat {
-            body = body
-                .child(
-                    div()
-                        .self_center()
-                        .px(px(12.0))
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(theme.date_chip)
-                        .text_size(px(11.0))
-                        .text_color(theme.chip_text)
-                        .child(format!(
-                            "เลือกแชท: {} ({}) • Timeline จริงจะมาใน Phase 8",
-                            chat.name, chat.id
-                        )),
-                )
-                .child(
-                    div()
-                        .max_w(px(460.0))
-                        .self_start()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(14.0))
-                        .bg(theme.incoming)
-                        .text_size(px(14.0))
-                        .text_color(theme.primary)
-                        .child(if chat.preview.is_empty() {
-                            "ยังไม่มีข้อความ".into()
-                        } else {
-                            chat.preview.clone()
-                        }),
-                );
-        } else {
-            body = body
-                .child(
-                    div()
-                        .self_center()
-                        .px(px(12.0))
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(theme.date_chip)
-                        .text_size(px(11.0))
-                        .text_color(theme.chip_text)
-                        .child(format!(
-                            "เข้าสู่ระบบแล้วในชื่อ {display_name} • เลือกแชททางซ้ายเพื่อดูรายละเอียด"
-                        )),
-                )
-                .child(
-                    div()
-                        .max_w(px(460.0))
-                        .self_start()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(14.0))
-                        .bg(theme.incoming)
-                        .text_size(px(14.0))
-                        .text_color(theme.primary)
-                        .child("รายการแชทแบบ Virtualized และโฟลเดอร์แชทพร้อมใช้งานแล้ว (Phase 6)"),
-                )
-                .child(
-                    div()
-                        .max_w(px(460.0))
-                        .self_end()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(14.0))
-                        .bg(theme.outgoing)
-                        .text_size(px(14.0))
-                        .text_color(theme.outgoing_text)
-                        .child("กดปุ่ม + โฟลเดอร์ ด้านบน หรือพิมพ์ค้นหากรองแชทได้ทันที"),
-                );
-        }
-
-        if let Some(note) = &self.status_notice {
-            body = body.child(
-                div()
-                    .self_center()
-                    .mt(px(8.0))
-                    .px(px(14.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(theme.field)
-                    .text_size(px(12.0))
-                    .text_color(theme.primary)
-                    .child(note.clone()),
-            );
-        }
-
-        div()
-            .id("chat-view-pane")
-            .flex_1()
-            .min_w(px(MIN_DETAIL_WIDTH))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(theme.chat)
-            .child(
-                div()
-                    .h(px(56.0))
-                    .px(px(20.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(theme.separator)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.primary)
-                                    .child(header_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.secondary)
-                                    .child(header_subtitle),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("theme-toggle-btn")
-                            .px(px(14.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(theme.line_green)
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_theme(cx);
-                            }))
-                            .child(format!("สลับเป็น{next_mode_label}")),
-                    ),
-            )
-            .child(body)
+        self.chat_view
+            .update(cx, |view, cx| view.render_themed(theme, on_toggle_theme, on_notice, cx))
     }
 
     fn render_workspace(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -571,7 +468,32 @@ impl LaabApp {
             .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(theme.separator))
             .child(self.render_list_pane(theme, cx))
             .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(theme.separator))
-            .child(self.render_chat_view_placeholder(theme, cx));
+            .child(self.render_chat_pane(theme, cx));
+
+        if let Some(note) = &self.status_notice {
+            workspace = workspace.child(
+                div()
+                    .id("status-notice-toast")
+                    .absolute()
+                    .bottom(px(18.0))
+                    .right(px(20.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.separator)
+                    .shadow_md()
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(theme.primary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.status_notice = None;
+                        cx.notify();
+                    }))
+                    .child(note.clone()),
+            );
+        }
 
         if self.rail_menu_open {
             workspace = workspace.child(render_rail_menu(

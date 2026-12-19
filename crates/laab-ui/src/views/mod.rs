@@ -1,5 +1,8 @@
 //! Top-level UI views for `laab-ui`.
 
 pub mod chat_list;
+pub mod chat_view;
 pub mod login;
+pub mod message_row;
 pub mod rail;
+pub mod timeline;

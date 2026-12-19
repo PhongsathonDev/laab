@@ -87,8 +87,12 @@ pub fn list_label_at(value: f64, now: DateTime<Local>) -> String {
     }
 }
 
+/// Formats a timeline day divider header relative to today.
+pub fn day_header(value: f64) -> String {
+    day_header_at(value, Local::now())
+}
+
 /// Formats a timeline day divider header relative to `now`.
-#[allow(dead_code)]
 pub fn day_header_at(value: f64, now: DateTime<Local>) -> String {
     let Some(d) = to_datetime(value) else {
         return String::new();
