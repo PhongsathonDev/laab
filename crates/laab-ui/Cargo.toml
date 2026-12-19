@@ -7,4 +7,9 @@ description = "Native Windows GUI for LAAB (GPUI)"
 
 [dependencies]
 anyhow = "1"
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
 laab-core = { path = "../laab-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
