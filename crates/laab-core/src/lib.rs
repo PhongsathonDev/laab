@@ -1,9 +1,44 @@
 //! Headless core library for LAAB on Windows.
-//!
-//! Phase 0 provides a minimal bootstrap that verifies the Cargo workspace and
-//! SQLCipher compilation on Windows.
+
+pub mod actions;
+pub mod analytics;
+pub mod cache;
+pub mod convert;
+pub mod crash;
+pub mod demo;
+pub mod emoji;
+pub mod events;
+pub mod keychain;
+pub mod line;
+pub mod logfile;
+pub mod media;
+pub mod model;
+pub mod notify;
+pub mod paths;
+pub mod preview;
+pub mod probe;
+pub mod reads;
+pub mod report;
+pub mod richmenu;
+pub mod service;
+pub mod session;
+pub mod state;
+pub mod stickers;
+pub mod store;
+pub mod usage;
+pub mod vault;
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
+
+/// Current Unix timestamp in milliseconds.
+pub fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
 
 /// Returns a short greeting string used by the Phase 0 bootstrap binary.
 pub fn hello() -> &'static str {
