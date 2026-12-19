@@ -1,6 +1,8 @@
 //! Native Windows entry point for LAAB (GPUI).
 
 mod app;
+mod components;
+mod image_cache;
 mod runtime;
 mod theme;
 mod util;
@@ -36,6 +38,7 @@ fn main() -> Result<()> {
 
     gpui_platform::application().run(move |cx| {
         app::init(cx);
+        image_cache::init(service.clone(), bridge.clone(), cx);
 
         let bounds = Bounds::centered(None, size(px(INITIAL_WIDTH), px(INITIAL_HEIGHT)), cx);
         let options = WindowOptions {

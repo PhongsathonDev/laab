@@ -10,6 +10,7 @@ use laab_core::events::CoreEvent;
 use laab_core::model::{Chat, Session};
 use laab_core::service::LaabService;
 
+use crate::image_cache;
 use crate::runtime::TokioBridge;
 use crate::theme::{Theme, ThemeMode};
 use crate::util::time::list_label;
@@ -269,6 +270,7 @@ impl LaabApp {
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(()) => {
+                        image_cache::clear_global(cx);
                         app.cache_bytes = Some(0);
                         app.status_notice = Some("ล้าง cache เรียบร้อยแล้ว".into());
                     }

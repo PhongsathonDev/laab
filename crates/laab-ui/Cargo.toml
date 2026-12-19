@@ -10,7 +10,9 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 laab-core = { path = "../laab-core" }
+lru = "0.16"
 qrcode = { version = "0.14", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tracing = "0.1"

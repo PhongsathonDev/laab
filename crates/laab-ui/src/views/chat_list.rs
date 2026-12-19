@@ -1,12 +1,11 @@
 //! Virtualized chat list column with chat folders, search filter, pin/mute
-//! indicators, and Thai relative timestamps (Phase 6 — placeholder avatars;
-//! vault image avatars land in Phase 7).
+//! indicators, vault-backed avatars, and Thai relative timestamps.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    AnyElement, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, StatefulInteractiveElement, Styled,
     UniformListScrollHandle, Window, deferred, div, hsla, prelude::FluentBuilder, px, rgb,
     uniform_list,
@@ -14,6 +13,9 @@ use gpui::{
 use laab_core::model::{Chat, Workspace};
 use laab_core::service::{ChatList, FolderAction, LaabService};
 
+use crate::components::avatar::{AvatarProps, render_avatar};
+#[cfg(test)]
+use crate::components::avatar::{color_for as avatar_color, initial_for as avatar_initial};
 use crate::theme::Theme;
 use crate::util::time::list_label;
 use crate::views::rail::unread_badge_label;
@@ -305,24 +307,6 @@ pub fn group_rows(list: &ChatList, chats: &[Chat], open: &HashSet<String>) -> Ve
         }
     }
     rows
-}
-
-/// Deterministic placeholder avatar background color derived from a chat ID.
-pub fn avatar_color(id: &str) -> Hsla {
-    const PALETTE: [u32; 8] = [
-        0x2f9e6a, 0x3b82f6, 0xe58e26, 0xc05692, 0x0d9488, 0x6366f1, 0xd97706, 0x64748b,
-    ];
-    let hash = id.bytes().fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-    rgb(PALETTE[(hash as usize) % PALETTE.len()]).into()
-}
-
-/// Picks a clean initial character for placeholder avatars (skips leading emoji ZWJ clutter).
-pub fn avatar_initial(name: &str) -> String {
-    name.trim()
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".into())
 }
 
 /// Splits `text` into `(before, matched, after)` for case-insensitive highlight.
@@ -1257,27 +1241,31 @@ impl ChatListView {
             theme.line_green
         };
 
+        let row_bg = if selected {
+            theme.row_selected
+        } else if in_folder {
+            theme.subtle_accent()
+        } else {
+            theme.list
+        };
+        let avatar_border = if selected {
+            theme.row_selected
+        } else {
+            theme.list
+        };
+
         let mut avatar = div()
             .relative()
             .size(px(AVATAR_SIZE))
             .flex_shrink_0()
-            .rounded_full()
-            .bg(if keep {
-                theme.line_green
-            } else {
-                avatar_color(&chat.id)
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(18.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(0xffffff))
-            .child(if keep {
-                "★".into()
-            } else {
-                avatar_initial(&display_name)
-            });
+            .child(render_avatar(
+                AvatarProps::new(&chat.id, &display_name, AVATAR_SIZE)
+                    .verified(chat.kind == "bot")
+                    .keep_memo(keep)
+                    .badge_border(avatar_border),
+                theme,
+                cx,
+            ));
 
         if pinned {
             avatar = avatar.child(
@@ -1289,11 +1277,7 @@ impl ChatListView {
                     .rounded_full()
                     .bg(theme.pin)
                     .border_2()
-                    .border_color(if selected {
-                        theme.row_selected
-                    } else {
-                        theme.list
-                    })
+                    .border_color(avatar_border)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1338,13 +1322,6 @@ impl ChatListView {
         };
 
         let chat_clone = chat.clone();
-        let row_bg = if selected {
-            theme.row_selected
-        } else if in_folder {
-            theme.subtle_accent()
-        } else {
-            theme.list
-        };
 
         div()
             .id(("chat-row", ix))

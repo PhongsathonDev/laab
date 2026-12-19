@@ -8,6 +8,7 @@ use gpui::{
 use laab_core::model::{Chat, Session};
 
 use crate::app::LaabApp;
+use crate::components::avatar::{AvatarProps, render_avatar};
 use crate::theme::{Theme, ThemeMode};
 
 /// Left navigation rail width, matching `desktop/src/components/Rail.tsx`.
@@ -88,7 +89,11 @@ pub fn render_rail(
     cx: &mut Context<LaabApp>,
 ) -> impl IntoElement {
     let badge = unread_badge_label(total_unread);
-    let initial = user_initial(session);
+    let (user_mid, user_name) = session
+        .profile
+        .as_ref()
+        .map(|p| (p.mid.as_str(), p.display_name.as_str()))
+        .unwrap_or(("", "ลาบ"));
     let mode_icon = match theme.mode {
         ThemeMode::Light => "☾",
         ThemeMode::Dark => "☀",
@@ -106,26 +111,38 @@ pub fn render_rail(
         .py(px(14.0))
         .bg(theme.rail);
 
+    let avatar_el = if user_mid.is_empty() {
+        div()
+            .id("rail-avatar")
+            .size(px(36.0))
+            .rounded_full()
+            .bg(theme.line_green)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(0xffffff))
+            .text_size(px(15.0))
+            .font_weight(FontWeight::BOLD)
+            .child(user_initial(session))
+            .into_any_element()
+    } else {
+        div()
+            .id("rail-avatar")
+            .child(render_avatar(
+                AvatarProps::new(user_mid, user_name, 36.0).badge_border(theme.rail),
+                theme,
+                cx,
+            ))
+            .into_any_element()
+    };
+
     // Top group: User avatar + primary navigation buttons
     let mut top = div()
         .flex()
         .flex_col()
         .items_center()
         .gap(px(10.0))
-        .child(
-            div()
-                .id("rail-avatar")
-                .size(px(36.0))
-                .rounded_full()
-                .bg(theme.line_green)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(0xffffff))
-                .text_size(px(15.0))
-                .font_weight(FontWeight::BOLD)
-                .child(initial),
-        );
+        .child(avatar_el);
 
     // Chats button + unread badge
     let mut chats_btn = div()
