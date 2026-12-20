@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, Focusable, FontWeight,
+    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, anchored, deferred, div, hsla, point,
     prelude::FluentBuilder, px, rgb,
@@ -136,6 +136,7 @@ pub struct SearchPaletteView {
     request_seq: u64,
     chat_map: HashMap<String, Chat>,
     input: Entity<TextInput>,
+    focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
 }
 
@@ -176,6 +177,7 @@ impl SearchPaletteView {
             request_seq: 0,
             chat_map: HashMap::new(),
             input,
+            focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
         }
     }
@@ -574,6 +576,7 @@ impl SearchPaletteView {
 
         let card = div()
             .id("search-palette-card")
+            .track_focus(&self.focus_handle)
             .w(px(640.0))
             .max_w(px(640.0))
             .h(px(520.0))

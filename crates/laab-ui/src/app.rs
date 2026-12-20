@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext, Context, Entity, FontFallbacks, InteractiveElement, IntoElement,
+    App, AppContext, Context, Entity, FocusHandle, FontFallbacks, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use laab_core::events::CoreEvent;
@@ -56,6 +56,7 @@ pub struct LaabApp {
     pub ready_update: Option<laab_core::updater::DownloadedUpdate>,
     pub checking_update: bool,
     quitting: bool,
+    focus_handle: FocusHandle,
     main_hwnd: Option<isize>,
     last_saved_window: Option<SavedWindowState>,
     pending_deep_link: Option<DeepLink>,
@@ -83,6 +84,9 @@ impl LaabApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         cx.observe_window_activation(window, |app, window, cx| {
             app.on_window_active_changed(window.is_window_active(), cx);
         })
@@ -248,7 +252,10 @@ impl LaabApp {
             &search_palette,
             window,
             |app, _, event: &SearchPaletteEvent, window, cx| match event {
-                SearchPaletteEvent::Close => cx.notify(),
+                SearchPaletteEvent::Close => {
+                    window.focus(&app.focus_handle, cx);
+                    cx.notify();
+                }
                 SearchPaletteEvent::OpenChat {
                     chat_id,
                     message_id,
@@ -259,6 +266,7 @@ impl LaabApp {
                         window.is_window_active(),
                         cx,
                     );
+                    window.focus(&app.focus_handle, cx);
                 }
             },
         )
@@ -367,6 +375,7 @@ impl LaabApp {
             ready_update: None,
             checking_update: false,
             quitting: false,
+            focus_handle,
             main_hwnd,
             last_saved_window: saved_window,
             pending_deep_link,
@@ -1130,6 +1139,7 @@ impl Render for LaabApp {
 
         let mut root = div()
             .id("laab-root")
+            .track_focus(&self.focus_handle)
             .size_full()
             .overflow_hidden()
             .bg(theme.chat)

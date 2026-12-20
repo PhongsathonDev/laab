@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, Focusable, FontWeight,
+    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, StatefulInteractiveElement,
     Styled, Window, div, prelude::FluentBuilder, px,
 };
@@ -124,12 +124,14 @@ pub fn counter_label(current_index: usize, total: usize, query: &str) -> String 
 /// Stateful in-chat search bar rendered below the chat header (`Ctrl+F`).
 pub struct InChatSearchBar {
     input: Entity<TextInput>,
+    focus_handle: FocusHandle,
     open: bool,
     query: String,
     hits: Vec<String>,
     index: usize,
     snapshot: Vec<Message>,
     needs_clear: bool,
+    needs_focus: bool,
 }
 
 impl EventEmitter<InChatSearchEvent> for InChatSearchBar {}
@@ -157,12 +159,14 @@ impl InChatSearchBar {
 
         Self {
             input,
+            focus_handle: cx.focus_handle(),
             open: false,
             query: String::new(),
             hits: Vec::new(),
             index: 0,
             snapshot: Vec::new(),
             needs_clear: false,
+            needs_focus: false,
         }
     }
 
@@ -188,6 +192,7 @@ impl InChatSearchBar {
         }
         let was_open = self.open;
         self.open = true;
+        self.needs_focus = true;
         if was_open {
             let handle = self.input.focus_handle(cx);
             window.focus(&handle, cx);
@@ -297,7 +302,7 @@ impl InChatSearchBar {
     }
 
     pub fn render_themed(
-        &self,
+        &mut self,
         theme: Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -305,12 +310,18 @@ impl InChatSearchBar {
         if !self.open {
             return None;
         }
+        if self.needs_focus {
+            self.needs_focus = false;
+            let handle = self.input.focus_handle(cx);
+            window.focus(&handle, cx);
+        }
         let total = self.hits.len();
         let has_hits = total > 0;
         let label = counter_label(self.index, total, &self.query);
 
         let bar = div()
             .id("in-chat-search-bar")
+            .track_focus(&self.focus_handle)
             .px(px(14.0))
             .py(px(7.0))
             .flex_shrink_0()
