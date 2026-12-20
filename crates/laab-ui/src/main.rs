@@ -35,6 +35,10 @@ fn main() -> Result<()> {
         let _guard = bridge.handle().enter();
         LaabService::new(demo)?
     };
+    laab_core::notify::setup(laab_core::keychain::SERVICE);
+    if !demo {
+        laab_core::crash::install(&service.state.paths.root);
+    }
 
     gpui_platform::application().run(move |cx| {
         app::init(cx);

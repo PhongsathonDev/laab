@@ -232,6 +232,16 @@ impl LaabApp {
         self.selected_chat_id = Some(chat.id.clone());
         self.selected_chat = Some(chat.clone());
         self.status_notice = None;
+        {
+            let mut focus = self
+                .service
+                .state
+                .focus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            focus.chat = Some(chat.id.clone());
+            focus.active = window_active;
+        }
         self.chat_list_view.update(cx, |view, cx| {
             view.set_selected_chat(Some(chat.id.clone()), cx);
         });
@@ -242,6 +252,15 @@ impl LaabApp {
     }
 
     pub fn on_window_active_changed(&mut self, active: bool, cx: &mut Context<Self>) {
+        {
+            let mut focus = self
+                .service
+                .state
+                .focus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            focus.active = active;
+        }
         if active {
             self.chat_view.update(cx, |view, cx| {
                 view.mark_active_read(cx);
@@ -262,6 +281,15 @@ impl LaabApp {
                     self.rail_menu_open = false;
                     self.selected_chat_id = None;
                     self.selected_chat = None;
+                    {
+                        let mut focus = self
+                            .service
+                            .state
+                            .focus
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        focus.chat = None;
+                    }
                     self.chat_list_view.update(cx, |view, cx| {
                         view.set_selected_chat(None, cx);
                     });

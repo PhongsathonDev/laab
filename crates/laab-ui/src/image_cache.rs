@@ -58,8 +58,7 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 
     let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let prefix_len = trimmed.len().min(512);
-    let head = std::str::from_utf8(&trimmed[..prefix_len])
-        .ok()?
+    let head = String::from_utf8_lossy(&trimmed[..prefix_len])
         .trim_start()
         .to_ascii_lowercase();
     if head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg")) {
