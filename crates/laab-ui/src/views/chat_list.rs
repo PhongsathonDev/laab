@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, deferred, div, hsla, prelude::FluentBuilder, px, rgb,
-    uniform_list,
+    AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, anchored, deferred, div, hsla, point,
+    prelude::FluentBuilder, px, rgb, uniform_list,
 };
 use laab_core::model::{Chat, Workspace};
 use laab_core::service::{ChatList, FolderAction, LaabService};
@@ -19,6 +19,7 @@ use crate::components::avatar::{color_for as avatar_color, initial_for as avatar
 use crate::components::context_menu::{
     ContextMenuItem, ContextMenuState, MenuAction, render_context_menu,
 };
+use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 use crate::util::time::list_label;
@@ -336,15 +337,6 @@ pub fn split_highlight<'a>(text: &'a str, query: &str) -> Option<(&'a str, &'a s
     }
 }
 
-/// Focus target inside [`ChatListView`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum FocusTarget {
-    #[default]
-    None,
-    Search,
-    FolderDialog,
-}
-
 /// Callback invoked when a chat row is clicked.
 pub type SelectChatCallback = Rc<dyn Fn(Chat, &mut Window, &mut gpui::App)>;
 
@@ -364,8 +356,8 @@ pub struct ChatListView {
     pub error: Option<String>,
     cached_rows: Vec<ListRow>,
     cached_pinned: HashSet<String>,
-    focus_target: FocusTarget,
-    focus_handle: FocusHandle,
+    search_input: Entity<TextInput>,
+    folder_input: Entity<TextInput>,
     scroll_handle: UniformListScrollHandle,
     on_select: Option<SelectChatCallback>,
 }
@@ -377,6 +369,52 @@ impl ChatListView {
         my_mid: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let search_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("ค้นหาข้อความและห้องแชท")
+                .with_font_size(12.5)
+                .with_line_height(18.0)
+                .with_padding(0.0, 0.0)
+                .with_chromeless(true)
+                .with_submit_on_enter(false)
+        });
+        let folder_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("ชื่อโฟลเดอร์")
+                .with_font_size(13.0)
+                .with_line_height(20.0)
+                .with_padding(10.0, 8.0)
+                .with_submit_on_enter(true)
+        });
+
+        cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Changed(text) = event {
+                this.query = text.to_string();
+                this.recompute_rows();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&folder_input, |this, _, event: &TextInputEvent, cx| {
+            match event {
+                TextInputEvent::Changed(text) => {
+                    if let Some(dialog) = this.folder_dialog.as_mut() {
+                        dialog.name = text.to_string();
+                        dialog.error = None;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Submit(text) => {
+                    if let Some(dialog) = this.folder_dialog.as_mut() {
+                        dialog.name = text.to_string();
+                    }
+                    this.submit_folder_dialog(cx);
+                }
+            }
+        })
+        .detach();
+
         let mut view = Self {
             service,
             bridge,
@@ -392,8 +430,8 @@ impl ChatListView {
             error: None,
             cached_rows: Vec::new(),
             cached_pinned: HashSet::new(),
-            focus_target: FocusTarget::None,
-            focus_handle: cx.focus_handle(),
+            search_input,
+            folder_input,
             scroll_handle: UniformListScrollHandle::new(),
             on_select: None,
         };
@@ -735,8 +773,9 @@ impl ChatListView {
         cx.notify();
     }
 
-    pub fn clear_query(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_query(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.query.clear();
+        self.search_input.update(cx, |inp, cx| inp.clear(window, cx));
         self.recompute_rows();
         cx.notify();
     }
@@ -747,8 +786,9 @@ impl ChatListView {
             name: String::new(),
             error: None,
         });
-        self.focus_target = FocusTarget::FolderDialog;
-        self.focus_handle.focus(window, cx);
+        self.folder_input.update(cx, |inp, cx| inp.clear(window, cx));
+        let handle = self.folder_input.focus_handle(cx);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -758,19 +798,21 @@ impl ChatListView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let name = folder.name.clone();
         self.folder_dialog = Some(FolderDialogState {
             rename_id: Some(folder.id.clone()),
-            name: folder.name.clone(),
+            name: name.clone(),
             error: None,
         });
-        self.focus_target = FocusTarget::FolderDialog;
-        self.focus_handle.focus(window, cx);
+        self.folder_input
+            .update(cx, |inp, cx| inp.set_text(name, window, cx));
+        let handle = self.folder_input.focus_handle(cx);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
     pub fn close_folder_dialog(&mut self, cx: &mut Context<Self>) {
         self.folder_dialog = None;
-        self.focus_target = FocusTarget::None;
         cx.notify();
     }
 
@@ -778,7 +820,9 @@ impl ChatListView {
         let Some(dialog) = self.folder_dialog.as_mut() else {
             return;
         };
-        let name = dialog.name.trim().to_string();
+        let input_text = self.folder_input.read(cx).text().to_string();
+        let name = input_text.trim().to_string();
+        dialog.name = input_text;
         if name.is_empty() {
             dialog.error = Some("กรุณาใส่ชื่อโฟลเดอร์".into());
             cx.notify();
@@ -792,7 +836,6 @@ impl ChatListView {
         match self.service.manage_folder(action) {
             Ok(created) => {
                 self.folder_dialog = None;
-                self.focus_target = FocusTarget::None;
                 if let Some(workspace) = created {
                     self.filter = ChatFilter::Folder(workspace.id);
                 }
@@ -838,85 +881,22 @@ impl ChatListView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ks = &event.keystroke;
-        match self.focus_target {
-            FocusTarget::FolderDialog => {
-                let Some(dialog) = self.folder_dialog.as_mut() else {
-                    return;
-                };
-                match ks.key.as_str() {
-                    "escape" => {
-                        self.close_folder_dialog(cx);
-                    }
-                    "enter" => {
-                        self.submit_folder_dialog(cx);
-                    }
-                    "backspace" => {
-                        dialog.name.pop();
-                        dialog.error = None;
-                        cx.notify();
-                    }
-                    "v" if ks.modifiers.control || ks.modifiers.platform => {
-                        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                            let clean: String =
-                                text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-                            dialog.name.push_str(&clean);
-                            dialog.error = None;
-                            cx.notify();
-                        }
-                    }
-                    _ => {
-                        if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
-                            return;
-                        }
-                        if let Some(ch) = ks.key_char.as_deref()
-                            && !ch.chars().any(char::is_control)
-                        {
-                            dialog.name.push_str(ch);
-                            dialog.error = None;
-                            cx.notify();
-                        }
-                    }
-                }
-            }
-            FocusTarget::Search => match ks.key.as_str() {
-                "escape" => {
-                    self.query.clear();
-                    self.focus_target = FocusTarget::None;
-                    self.recompute_rows();
-                    cx.notify();
-                }
-                "backspace" => {
-                    self.query.pop();
-                    self.recompute_rows();
-                    cx.notify();
-                }
-                "v" if ks.modifiers.control || ks.modifiers.platform => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        let clean: String =
-                            text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-                        self.query.push_str(&clean);
-                        self.recompute_rows();
-                        cx.notify();
-                    }
-                }
-                _ => {
-                    if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
-                        return;
-                    }
-                    if let Some(ch) = ks.key_char.as_deref()
-                        && !ch.chars().any(char::is_control)
-                    {
-                        self.query.push_str(ch);
-                        self.recompute_rows();
-                        cx.notify();
-                    }
-                }
-            },
-            FocusTarget::None => {}
+        if event.keystroke.key.as_str() != "escape" {
+            return;
+        }
+        if self.folder_dialog.is_some() {
+            self.close_folder_dialog(cx);
+            cx.stop_propagation();
+        } else if self.context_menu.is_some() {
+            self.close_context_menu(cx);
+            cx.stop_propagation();
+        } else if self.search_input.focus_handle(cx).is_focused(window) || !self.query.is_empty() {
+            self.clear_query(window, cx);
+            window.blur(cx);
+            cx.stop_propagation();
         }
     }
 
@@ -955,7 +935,7 @@ impl ChatListView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(7.0))
             .overflow_x_scroll();
 
         for (idx, (filter, label)) in tabs.into_iter().enumerate() {
@@ -967,6 +947,7 @@ impl ChatListView {
                 .relative()
                 .flex_shrink_0()
                 .h_full()
+                .when(has_unread, |el| el.pr(px(6.0)))
                 .flex()
                 .items_center()
                 .cursor_pointer()
@@ -992,7 +973,7 @@ impl ChatListView {
                     div()
                         .absolute()
                         .top(px(12.0))
-                        .right(px(-6.0))
+                        .right(px(0.0))
                         .size(px(5.0))
                         .rounded_full()
                         .bg(theme.line_green),
@@ -1016,11 +997,11 @@ impl ChatListView {
         div()
             .id("chat-list-tabs")
             .h(px(46.0))
-            .px(px(10.0))
+            .px(px(8.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(4.0))
             .border_b_1()
             .border_color(theme.separator)
             .child(scroll_tabs)
@@ -1108,9 +1089,17 @@ impl ChatListView {
         )
     }
 
-    fn render_search_bar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let search_focused = self.focus_target == FocusTarget::Search;
+    fn render_search_bar(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let search_focused = self.search_input.focus_handle(cx).is_focused(window);
         let has_query = !self.query.is_empty();
+        let search_el = self.search_input.update(cx, |inp, cx| {
+            inp.render_themed(theme, window, cx).into_any_element()
+        });
 
         let mut field = div()
             .id("chat-search-field")
@@ -1132,35 +1121,12 @@ impl ChatListView {
             .gap(px(6.0))
             .cursor_text()
             .on_click(cx.listener(|this, _, window, cx| {
-                this.focus_target = FocusTarget::Search;
-                this.focus_handle.focus(window, cx);
+                let handle = this.search_input.focus_handle(cx);
+                window.focus(&handle, cx);
                 cx.notify();
             }))
             .child(div().text_size(px(13.0)).text_color(theme.secondary).child("⌕"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(12.5))
-                    .text_color(if has_query {
-                        theme.primary
-                    } else {
-                        theme.secondary
-                    })
-                    .child(if has_query {
-                        if search_focused {
-                            format!("{}|", self.query)
-                        } else {
-                            self.query.clone()
-                        }
-                    } else if search_focused {
-                        "|".into()
-                    } else {
-                        "ค้นหาข้อความและห้องแชท".into()
-                    }),
-            );
+            .child(div().flex_1().min_w_0().overflow_hidden().child(search_el));
 
         if has_query {
             field = field.child(
@@ -1169,6 +1135,7 @@ impl ChatListView {
                     .size(px(16.0))
                     .rounded_full()
                     .bg(theme.secondary)
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1176,8 +1143,8 @@ impl ChatListView {
                     .text_size(px(9.5))
                     .text_color(theme.list)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.clear_query(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_query(window, cx);
                     }))
                     .child("✕"),
             );
@@ -1532,7 +1499,6 @@ impl ChatListView {
             .flex_shrink_0()
             .child(render_avatar(
                 AvatarProps::new(&chat.id, &display_name, AVATAR_SIZE)
-                    .verified(chat.kind == "bot")
                     .keep_memo(keep)
                     .badge_border(avatar_border),
                 theme,
@@ -1739,7 +1705,12 @@ impl ChatListView {
             .into_any_element()
     }
 
-    fn render_folder_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_folder_dialog(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let dialog = self.folder_dialog.as_ref()?;
         let is_rename = dialog.rename_id.is_some();
         let title = if is_rename {
@@ -1748,10 +1719,14 @@ impl ChatListView {
             "สร้างโฟลเดอร์แชท"
         };
         let submit_label = if is_rename { "บันทึก" } else { "สร้าง" };
+        let viewport = window.viewport_size();
+        let input_el = self.folder_input.update(cx, |inp, cx| {
+            inp.render_themed(theme, window, cx).into_any_element()
+        });
 
         let mut card = div()
             .id("folder-dialog-card")
-            .w(px(300.0))
+            .w(px(320.0))
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(theme.popover)
@@ -1762,6 +1737,7 @@ impl ChatListView {
             .flex_col()
             .gap(px(12.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .text_size(px(14.5))
@@ -1769,29 +1745,7 @@ impl ChatListView {
                     .text_color(theme.primary)
                     .child(title),
             )
-            .child(
-                div()
-                    .id("folder-dialog-input")
-                    .h(px(36.0))
-                    .px(px(10.0))
-                    .rounded(px(7.0))
-                    .bg(theme.field)
-                    .border_1()
-                    .border_color(theme.line_green)
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .text_color(if dialog.name.is_empty() {
-                        theme.secondary
-                    } else {
-                        theme.primary
-                    })
-                    .child(if dialog.name.is_empty() {
-                        "ชื่อโฟลเดอร์|".into()
-                    } else {
-                        format!("{}|", dialog.name)
-                    }),
-            );
+            .child(div().id("folder-dialog-input").w_full().child(input_el));
 
         if let Some(err) = &dialog.error {
             card = card.child(
@@ -1844,18 +1798,25 @@ impl ChatListView {
 
         Some(
             deferred(
-                div()
-                    .id("folder-dialog-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(hsla(0.0, 0.0, 0.0, 0.45))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close_folder_dialog(cx);
-                    }))
-                    .child(card),
+                anchored().position(point(px(0.0), px(0.0))).child(
+                    div()
+                        .id("folder-dialog-backdrop")
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_folder_dialog(cx);
+                            }),
+                        )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(card),
+                ),
             )
             .into_any_element(),
         )
@@ -1865,7 +1826,7 @@ impl ChatListView {
     pub fn render_themed(
         &self,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let row_count = self.cached_rows.len();
@@ -1947,7 +1908,6 @@ impl ChatListView {
             .flex_col()
             .overflow_hidden()
             .bg(theme.list)
-            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.render_tabs(theme, cx));
 
@@ -1955,7 +1915,7 @@ impl ChatListView {
             root = root.child(toolbar);
         }
 
-        root = root.child(self.render_search_bar(theme, cx));
+        root = root.child(self.render_search_bar(theme, window, cx));
 
         if !self.query.trim().is_empty() && row_count > 0 {
             root = root.child(
@@ -1974,7 +1934,7 @@ impl ChatListView {
 
         root = root.child(list_area);
 
-        if let Some(dialog) = self.render_folder_dialog(theme, cx) {
+        if let Some(dialog) = self.render_folder_dialog(theme, window, cx) {
             root = root.child(dialog);
         }
 

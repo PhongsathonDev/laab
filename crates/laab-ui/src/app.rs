@@ -956,7 +956,7 @@ impl LaabApp {
     fn render_list_pane(
         &self,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         if self.active_page == RailPage::Bookmarks {

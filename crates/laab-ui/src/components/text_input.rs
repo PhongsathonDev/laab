@@ -1028,6 +1028,7 @@ pub struct TextInput {
     max_lines: usize,
     submit_on_enter: bool,
     disabled: bool,
+    chromeless: bool,
     is_selecting: bool,
     preferred_x: Option<Pixels>,
     scroll_offset: Point<Pixels>,
@@ -1065,6 +1066,7 @@ impl TextInput {
             max_lines: 1,
             submit_on_enter: true,
             disabled: false,
+            chromeless: false,
             is_selecting: false,
             preferred_x: None,
             scroll_offset: Point::default(),
@@ -1127,6 +1129,11 @@ impl TextInput {
 
     pub fn with_disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn with_chromeless(mut self, chromeless: bool) -> Self {
+        self.chromeless = chromeless;
         self
     }
 
@@ -1781,10 +1788,12 @@ impl TextInput {
             .w_full()
             .px(px(self.padding_x))
             .py(px(self.padding_y))
-            .rounded(px(8.0))
-            .bg(theme.field)
-            .border_1()
-            .border_color(border_color)
+            .when(!self.chromeless, |d| {
+                d.rounded(px(8.0))
+                    .bg(theme.field)
+                    .border_1()
+                    .border_color(border_color)
+            })
             .text_size(px(self.font_size))
             .line_height(px(self.line_height))
             .text_color(theme.primary)
