@@ -272,18 +272,24 @@ impl LaabApp {
                 let mut view = BookmarksView::new(s);
                 view.set_on_jump(Rc::new(move |bookmark, window, cx| {
                     let window_active = window.is_window_active();
-                    let _ = weak_for_bm_jump.update(cx, |app, cx| {
-                        app.open_chat_by_id(
-                            &bookmark.chat_id,
-                            Some(&bookmark.message_id),
-                            window_active,
-                            cx,
-                        );
+                    let weak = weak_for_bm_jump.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.open_chat_by_id(
+                                &bookmark.chat_id,
+                                Some(&bookmark.message_id),
+                                window_active,
+                                cx,
+                            );
+                        });
                     });
                 }));
                 view.set_on_notice(Rc::new(move |msg, _, cx| {
-                    let _ = weak_for_bm_notice.update(cx, |app, cx| {
-                        app.notify_status(msg, cx);
+                    let weak = weak_for_bm_notice.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.notify_status(msg, cx);
+                        });
                     });
                 }));
                 view
@@ -298,8 +304,13 @@ impl LaabApp {
                 let mut view = ChatListView::new(s, b, my_mid, cx);
                 view.set_on_select(Rc::new(move |chat, window, cx| {
                     let window_active = window.is_window_active();
-                    let _ = weak_for_select.update(cx, |app, cx| {
-                        app.select_chat(chat, window_active, cx);
+                    let weak = weak_for_select.clone();
+                    // Defer so ChatListView releases its mutable lease before LaabApp::select_chat
+                    // updates chat_list_view (prevents GPUI re-entrant Entity::update panic).
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.select_chat(chat, window_active, cx);
+                        });
                     });
                 }));
                 view
