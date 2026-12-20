@@ -759,14 +759,14 @@ fn render_bubble_content(
             let icon = if call_kind_is_video(m) { "📹" } else { "📞" };
             div()
                 .flex()
-                .flex_col()
+                .flex_row()
                 .items_center()
-                .gap(px(3.0))
-                .px(px(6.0))
+                .gap(px(8.0))
+                .px(px(2.0))
                 .py(px(2.0))
                 .text_size(px(13.5))
                 .text_color(text_color)
-                .child(div().text_size(px(16.0)).child(icon))
+                .child(div().flex_shrink_0().text_size(px(15.0)).child(icon))
                 .child(call_bubble_label(m))
                 .into_any_element()
         }
@@ -914,16 +914,35 @@ fn render_bubble_content(
     }
 }
 
+/// Computes aspect-ratio-preserving display dimensions that fit inside
+/// `(max_w, max_h)` without distorting or over-cropping the image.
+fn fit_media_bubble_size(nat_w: f32, nat_h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if nat_w <= 0.0 || nat_h <= 0.0 || max_w <= 0.0 || max_h <= 0.0 {
+        return (200.0, 140.0);
+    }
+    let scale = (max_w / nat_w).min(max_h / nat_h).min(1.0);
+    let w = (nat_w * scale).max(64.0);
+    let h = (nat_h * scale).max(64.0);
+    (w, h)
+}
+
 fn render_media_image(m: &Message, ctx: &RowRenderContext<'_>, cx: &mut App) -> AnyElement {
     let theme = ctx.theme;
     let msg_id = m.id.clone();
     let on_open = ctx.callbacks.on_open_viewer.clone();
     let body: AnyElement = if let Some(render_image) = image_cache::get_message_image(m, false, cx)
     {
+        let sz = render_image.size(0);
+        let (w, h) = fit_media_bubble_size(
+            sz.width.0 as f32,
+            sz.height.0 as f32,
+            260.0,
+            280.0,
+        );
         img(ImageSource::Render(render_image))
-            .max_w(px(260.0))
-            .max_h(px(280.0))
-            .object_fit(ObjectFit::Cover)
+            .w(px(w))
+            .h(px(h))
+            .object_fit(ObjectFit::Contain)
             .rounded(px(4.0))
             .bg(theme.incoming)
             .into_any_element()
@@ -2175,5 +2194,22 @@ mod tests {
         let album = album_card_info(&album_meta).unwrap();
         assert_eq!(album.title, "สร้างอัลบั้ม \"Workshop\"");
         assert_eq!(album.count, 4);
+    }
+
+    #[test]
+    fn fit_media_bubble_size_preserves_aspect_ratio() {
+        let (w, h) = fit_media_bubble_size(520.0, 340.0, 260.0, 280.0);
+        assert!((w - 260.0).abs() < 0.01);
+        assert!((h - 170.0).abs() < 0.01);
+
+        let (pw, ph) = fit_media_bubble_size(400.0, 800.0, 260.0, 280.0);
+        assert!((pw - 140.0).abs() < 0.01);
+        assert!((ph - 280.0).abs() < 0.01);
+
+        let (sw, sh) = fit_media_bubble_size(120.0, 90.0, 260.0, 280.0);
+        assert!((sw - 120.0).abs() < 0.01);
+        assert!((sh - 90.0).abs() < 0.01);
+
+        assert_eq!(fit_media_bubble_size(0.0, 100.0, 260.0, 280.0), (200.0, 140.0));
     }
 }
