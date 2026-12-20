@@ -104,8 +104,18 @@ impl Focusable for GroupSheetView {
 
 impl GroupSheetView {
     pub fn new(service: LaabService, bridge: TokioBridge, cx: &mut Context<Self>) -> Self {
-        let name_input = cx.new(|cx| TextInput::new(cx).with_placeholder("ชื่อกลุ่ม"));
-        let search_input = cx.new(|cx| TextInput::new(cx).with_placeholder("ค้นหาด้วยชื่อ"));
+        let name_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("ชื่อกลุ่ม")
+                .with_padding(0.0, 0.0)
+                .with_chromeless(true)
+        });
+        let search_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("ค้นหาด้วยชื่อ")
+                .with_padding(0.0, 0.0)
+                .with_chromeless(true)
+        });
         cx.subscribe(&name_input, |_, _, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Changed(_)) {
                 cx.notify();
