@@ -947,17 +947,16 @@ impl ChatListView {
         tabs.push((ChatFilter::Groups, "กลุ่ม".into()));
         tabs.push((ChatFilter::Official, "บัญชีทางการ".into()));
 
-        let mut bar = div()
-            .id("chat-list-tabs")
-            .h(px(46.0))
-            .px(px(12.0))
+        let mut scroll_tabs = div()
+            .id("chat-list-tabs-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(14.0))
-            .overflow_x_scroll()
-            .border_b_1()
-            .border_color(theme.separator);
+            .gap(px(10.0))
+            .overflow_x_scroll();
 
         for (idx, (filter, label)) in tabs.into_iter().enumerate() {
             let active = self.filter == filter;
@@ -971,7 +970,7 @@ impl ChatListView {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .text_size(px(13.0))
+                .text_size(px(12.5))
                 .font_weight(if active {
                     FontWeight::BOLD
                 } else {
@@ -993,7 +992,7 @@ impl ChatListView {
                     div()
                         .absolute()
                         .top(px(12.0))
-                        .right(px(-7.0))
+                        .right(px(-6.0))
                         .size(px(5.0))
                         .rounded_full()
                         .bg(theme.line_green),
@@ -1011,26 +1010,36 @@ impl ChatListView {
                         .bg(theme.primary),
                 );
             }
-            bar = bar.child(btn);
+            scroll_tabs = scroll_tabs.child(btn);
         }
 
-        bar.child(
-            div()
-                .id("chat-tab-add-folder")
-                .flex_shrink_0()
-                .ml_auto()
-                .px(px(6.0))
-                .py(px(3.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .text_size(px(12.0))
-                .text_color(theme.secondary)
-                .hover(|h| h.bg(theme.row_hover).text_color(theme.primary))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_create_folder_dialog(window, cx);
-                }))
-                .child("+ โฟลเดอร์"),
-        )
+        div()
+            .id("chat-list-tabs")
+            .h(px(46.0))
+            .px(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .border_b_1()
+            .border_color(theme.separator)
+            .child(scroll_tabs)
+            .child(
+                div()
+                    .id("chat-tab-add-folder")
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(theme.secondary)
+                    .hover(|h| h.bg(theme.row_hover).text_color(theme.primary))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_create_folder_dialog(window, cx);
+                    }))
+                    .child("+ โฟลเดอร์"),
+            )
     }
 
     fn render_folder_toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
