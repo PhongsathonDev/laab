@@ -729,6 +729,106 @@ impl LaabService {
     pub async fn load_sticker_bytes(&self, sticker_id: &str) -> Result<Vec<u8>> {
         media::load_sticker_bytes(&self.state, sticker_id).await
     }
+
+    // -- Calendar -----------------------------------------------------------
+
+    /// Returns the last cached calendar payload for `key` (`chat_id` or `"all"`).
+    pub fn cached_calendar(&self, key: &str) -> Option<actions::AllCalendars> {
+        if self.state.demo {
+            return None;
+        }
+        actions::cached_calendar(&self.state, key)
+    }
+
+    /// Loads events for a single chat's calendar.
+    pub async fn calendar_events(&self, chat_id: &str) -> Result<Vec<actions::CalendarEvent>> {
+        usage::hit(usage::Action::OpenedCalendar);
+        if self.state.demo {
+            return Ok(demo::calendar_events(chat_id));
+        }
+        actions::mark_calendar_used(&self.state);
+        actions::calendar_events(&self.state, chat_id).await
+    }
+
+    /// Loads every visible calendar and its events at once.
+    pub async fn all_calendar_events(&self) -> Result<actions::AllCalendars> {
+        usage::hit(usage::Action::OpenedCalendar);
+        if self.state.demo {
+            return Ok(demo::all_calendar_events());
+        }
+        actions::mark_calendar_used(&self.state);
+        actions::all_calendar_events(&self.state).await
+    }
+
+    /// Creates a new event on a chat's (or personal `cal:`) calendar.
+    pub async fn create_calendar_event(
+        &self,
+        chat_id: &str,
+        event: &actions::CalendarEventInput,
+        notify: bool,
+    ) -> Result<()> {
+        if self.state.demo {
+            demo::save_calendar_event(chat_id, None, event);
+            return Ok(());
+        }
+        actions::create_calendar_event(&self.state, chat_id, event, notify).await
+    }
+
+    /// Updates an existing event on a calendar.
+    pub async fn update_calendar_event(
+        &self,
+        chat_id: &str,
+        event_id: &str,
+        updated_at: i64,
+        event: &actions::CalendarEventInput,
+        notify: bool,
+    ) -> Result<()> {
+        if self.state.demo {
+            demo::save_calendar_event(chat_id, Some(event_id), event);
+            return Ok(());
+        }
+        actions::update_calendar_event(&self.state, chat_id, event_id, updated_at, event, notify)
+            .await
+    }
+
+    /// Deletes an event from a calendar.
+    pub async fn delete_calendar_event(
+        &self,
+        chat_id: &str,
+        event_id: &str,
+        updated_at: i64,
+        notify: bool,
+    ) -> Result<()> {
+        if self.state.demo {
+            demo::delete_calendar_event(chat_id, event_id);
+            return Ok(());
+        }
+        actions::delete_calendar_event(&self.state, chat_id, event_id, updated_at, notify).await
+    }
+
+    /// Accepts or declines an invitation to a calendar event (or one occurrence).
+    pub async fn respond_calendar_invitation(
+        &self,
+        chat_id: &str,
+        event_id: &str,
+        recur_id: Option<i64>,
+        accept: bool,
+        updated_at: i64,
+    ) -> Result<()> {
+        if self.state.demo {
+            demo::respond_calendar_invitation(chat_id, event_id, accept);
+            return Ok(());
+        }
+        actions::respond_calendar_invitation(
+            &self.state,
+            chat_id,
+            event_id,
+            recur_id,
+            accept,
+            updated_at,
+        )
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------

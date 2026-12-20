@@ -218,6 +218,29 @@ pub fn render_rail(
         }))
         .child("★");
 
+    // Calendar button (opens standalone all-calendars window)
+    let calendar_btn = div()
+        .id("rail-btn-calendar")
+        .w(px(44.0))
+        .h(px(40.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(17.0))
+        .text_color(theme.rail_icon)
+        .hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_calendar(
+                crate::util::calendar::ALL_CALENDARS.to_string(),
+                "ทุกปฏิทิน".to_string(),
+                None,
+                cx,
+            );
+        }))
+        .child("📅");
+
     // Search button (Ctrl+K hint)
     let search_btn = div()
         .id("rail-btn-search")
@@ -241,6 +264,7 @@ pub fn render_rail(
         .child(div().h(px(2.0)))
         .child(chats_btn)
         .child(bookmarks_btn)
+        .child(calendar_btn)
         .child(search_btn);
 
     // Bottom group: Theme toggle + More (`⋯`) menu button

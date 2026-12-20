@@ -1,6 +1,7 @@
 //! Top-level UI views for `laab-ui`.
 
 pub mod bookmarks;
+pub mod calendar;
 pub mod chat_list;
 pub mod chat_view;
 pub mod composer;

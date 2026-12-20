@@ -155,6 +155,9 @@ impl LaabApp {
             ChatViewEvent::OpenInfo(chat) => {
                 app.open_chat_info(chat.clone(), window, cx);
             }
+            ChatViewEvent::OpenCalendar(chat) => {
+                app.open_calendar(chat.id.clone(), chat.name.clone(), None, cx);
+            }
         })
         .detach();
 
@@ -556,6 +559,28 @@ impl LaabApp {
         self.rail_menu_open = false;
         self.search_palette.update(cx, |p, cx| p.open(window, cx));
         cx.notify();
+    }
+
+    pub fn open_calendar(
+        &mut self,
+        chat_id: String,
+        chat_name: String,
+        day: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.rail_menu_open = false;
+        let payload = crate::views::calendar::CalendarPayload {
+            chat_id,
+            chat_name,
+            day,
+            theme_mode: self.theme_mode,
+        };
+        crate::views::calendar::open_calendar_window(
+            self.service.clone(),
+            self.bridge.clone(),
+            payload,
+            cx,
+        );
     }
 
     fn handle_capture_key_down(

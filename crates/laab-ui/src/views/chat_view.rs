@@ -38,6 +38,7 @@ pub enum ChatViewEvent {
     Forward(Message),
     OpenAllBookmarks,
     OpenInfo(Chat),
+    OpenCalendar(Chat),
 }
 
 /// Right-hand chat view holding the header, announcements/bookmarks bars,
@@ -672,6 +673,26 @@ impl ChatView {
                     }))
                     .child("🔍")
             })
+            .child(
+                div()
+                    .id("chat-header-calendar")
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.0))
+                    .text_color(theme.secondary)
+                    .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(chat) = this.chat.clone() {
+                            cx.emit(ChatViewEvent::OpenCalendar(chat));
+                        }
+                    }))
+                    .child("📅"),
+            )
             .child(
                 div()
                     .id("chat-header-info")
