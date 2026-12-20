@@ -2,8 +2,9 @@
 //! mute/search/info controls) and the virtualized [`TimelineView`].
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, rgb,
+    AnyElement, AppContext, Context, Entity, EventEmitter, ExternalPaths, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder, px, rgb,
 };
 use laab_core::model::Chat;
 use laab_core::service::LaabService;
@@ -12,18 +13,31 @@ use crate::app::MIN_DETAIL_WIDTH;
 use crate::components::avatar::{AvatarProps, render_avatar};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
+use crate::views::composer::{ComposerEvent, ComposerView};
 use crate::views::message_row::{StringCallback, UnitCallback};
+use crate::views::sticker_panel::{StickerPanelEvent, StickerPanelView};
 use crate::views::timeline::TimelineView;
 
-/// Right-hand chat view holding the header and virtualized message timeline.
+/// Events emitted by [`ChatView`] up to [`crate::app::LaabApp`].
+#[derive(Debug, Clone)]
+pub enum ChatViewEvent {
+    Notice(String),
+}
+
+/// Right-hand chat view holding the header, virtualized timeline, sticker panel, and composer.
 pub struct ChatView {
     service: LaabService,
     bridge: TokioBridge,
     chat: Option<Chat>,
     my_mid: Option<String>,
     timeline: Entity<TimelineView>,
+    composer: Entity<ComposerView>,
+    sticker_panel: Entity<StickerPanelView>,
+    sticker_open: bool,
     info_open: bool,
 }
+
+impl EventEmitter<ChatViewEvent> for ChatView {}
 
 impl ChatView {
     pub fn new(
@@ -40,6 +54,40 @@ impl ChatView {
             let mid = my_mid.clone();
             cx.new(|cx| TimelineView::new(s, b, mid, my_name, on_notice, cx))
         };
+        let composer = {
+            let s = service.clone();
+            let b = bridge.clone();
+            cx.new(|cx| ComposerView::new(s, b, cx))
+        };
+        let sticker_panel = {
+            let s = service.clone();
+            let b = bridge.clone();
+            cx.new(|cx| StickerPanelView::new(s, b, cx))
+        };
+
+        cx.subscribe(&composer, |this, _, event: &ComposerEvent, cx| match event {
+            ComposerEvent::ToggleStickers => {
+                this.toggle_stickers(cx);
+            }
+            ComposerEvent::Notice(msg) => {
+                cx.emit(ChatViewEvent::Notice(msg.clone()));
+            }
+        })
+        .detach();
+
+        cx.subscribe(&sticker_panel, |this, _, event: &StickerPanelEvent, cx| {
+            match event {
+                StickerPanelEvent::Close => {
+                    this.sticker_open = false;
+                    this.composer.update(cx, |c, cx| c.set_sticker_open(false, cx));
+                    cx.notify();
+                }
+                StickerPanelEvent::Notice(msg) => {
+                    cx.emit(ChatViewEvent::Notice(msg.clone()));
+                }
+            }
+        })
+        .detach();
 
         Self {
             service,
@@ -47,6 +95,9 @@ impl ChatView {
             chat: None,
             my_mid,
             timeline,
+            composer,
+            sticker_panel,
+            sticker_open: false,
             info_open: false,
         }
     }
@@ -76,8 +127,21 @@ impl ChatView {
 
         if prev_id != next_id {
             self.info_open = false;
+            self.sticker_open = false;
+            let is_group = chat.as_ref().is_some_and(|c| c.kind == "group");
+            let session_state = self.service.session().state;
+            let disabled = !matches!(session_state.as_str(), "ready" | "demo")
+                || chat.as_ref().is_some_and(|c| c.invited);
+
             self.timeline.update(cx, |tl, cx| {
                 tl.set_chat(chat, cx);
+            });
+            self.composer.update(cx, |c, cx| {
+                c.set_chat(next_id.clone(), is_group, disabled, None, cx);
+                c.set_sticker_open(false, cx);
+            });
+            self.sticker_panel.update(cx, |sp, cx| {
+                sp.set_chat_id(next_id.clone(), cx);
             });
 
             if let Some(chat_id) = next_id {
@@ -194,11 +258,26 @@ impl ChatView {
         self.my_mid.as_deref() == Some(chat.id.as_str())
     }
 
+    fn toggle_stickers(&mut self, cx: &mut Context<Self>) {
+        self.sticker_open = !self.sticker_open;
+        let open = self.sticker_open;
+        self.composer.update(cx, |c, cx| {
+            c.set_sticker_open(open, cx);
+        });
+        if open {
+            self.sticker_panel.update(cx, |sp, cx| {
+                sp.reload_recent(cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub fn render_themed(
         &mut self,
         theme: Theme,
         on_toggle_theme: UnitCallback,
         on_notice: StringCallback,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(chat) = self.chat.clone() else {
@@ -343,6 +422,19 @@ impl ChatView {
             .timeline
             .update(cx, |tl, cx| tl.render_themed(theme, cx));
 
+        let sticker_el = if self.sticker_open {
+            Some(
+                self.sticker_panel
+                    .update(cx, |sp, cx| sp.render_themed(theme, cx)),
+            )
+        } else {
+            None
+        };
+
+        let composer_el = self
+            .composer
+            .update(cx, |c, cx| c.render_themed(theme, window, cx));
+
         let mut pane = div()
             .id("chat-view-pane")
             .flex_1()
@@ -352,6 +444,18 @@ impl ChatView {
             .flex_col()
             .overflow_hidden()
             .bg(theme.chat)
+            .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                let count = ev.drag(cx).paths().len();
+                this.composer.update(cx, |c, cx| {
+                    c.set_dragging_count(Some(count), cx);
+                });
+            }))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let owned: Vec<_> = paths.paths().to_vec();
+                this.composer.update(cx, |c, cx| {
+                    c.stage_dropped_paths(&owned, cx);
+                });
+            }))
             .child(header);
 
         if self.info_open {
@@ -380,7 +484,11 @@ impl ChatView {
             );
         }
 
-        pane.child(timeline_el).into_any_element()
+        pane = pane.child(timeline_el);
+        if let Some(sp) = sticker_el {
+            pane = pane.child(sp);
+        }
+        pane.child(composer_el).into_any_element()
     }
 
     fn render_empty(&self, theme: Theme, on_toggle_theme: UnitCallback) -> AnyElement {

@@ -2,7 +2,9 @@
 
 pub mod chat_list;
 pub mod chat_view;
+pub mod composer;
 pub mod login;
 pub mod message_row;
 pub mod rail;
+pub mod sticker_panel;
 pub mod timeline;

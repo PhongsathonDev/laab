@@ -14,7 +14,7 @@ use crate::image_cache;
 use crate::runtime::TokioBridge;
 use crate::theme::{Theme, ThemeMode};
 use crate::views::chat_list::ChatListView;
-use crate::views::chat_view::ChatView;
+use crate::views::chat_view::{ChatView, ChatViewEvent};
 use crate::views::login::{LoginView, is_authenticated_state};
 use crate::views::message_row::{StringCallback, UnitCallback};
 use crate::views::rail::{RailPage, render_rail, render_rail_menu, unread_badge_count};
@@ -87,6 +87,10 @@ impl LaabApp {
             let mid = my_mid.clone();
             cx.new(|cx| ChatView::new(s, b, mid, my_name, on_notice, cx))
         };
+        cx.subscribe(&chat_view, |app, _, event: &ChatViewEvent, cx| match event {
+            ChatViewEvent::Notice(msg) => app.notify_status(msg.clone(), cx),
+        })
+        .detach();
 
         let weak_for_select = weak.clone();
         let chat_list_view = {
@@ -430,7 +434,12 @@ impl LaabApp {
             .into_any_element()
     }
 
-    fn render_chat_pane(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_chat_pane(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let weak_toggle = cx.entity().downgrade();
         let on_toggle_theme: UnitCallback = Rc::new(move |_, cx| {
             let _ = weak_toggle.update(cx, |app, cx| {
@@ -446,11 +455,17 @@ impl LaabApp {
                 });
             });
 
-        self.chat_view
-            .update(cx, |view, cx| view.render_themed(theme, on_toggle_theme, on_notice, cx))
+        self.chat_view.update(cx, |view, cx| {
+            view.render_themed(theme, on_toggle_theme, on_notice, window, cx)
+        })
     }
 
-    fn render_workspace(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_workspace(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut workspace = div()
             .relative()
             .size_full()
@@ -468,7 +483,7 @@ impl LaabApp {
             .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(theme.separator))
             .child(self.render_list_pane(theme, cx))
             .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(theme.separator))
-            .child(self.render_chat_pane(theme, cx));
+            .child(self.render_chat_pane(theme, window, cx));
 
         if let Some(note) = &self.status_notice {
             workspace = workspace.child(
@@ -509,7 +524,7 @@ impl LaabApp {
 }
 
 impl Render for LaabApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let fallbacks = FontFallbacks::from_fonts(vec!["Leelawadee UI".to_string()]);
 
@@ -523,7 +538,7 @@ impl Render for LaabApp {
         root.text_style().font_fallbacks = Some(fallbacks);
 
         if is_authenticated_state(&self.session.state) {
-            root.child(self.render_workspace(theme, cx))
+            root.child(self.render_workspace(theme, window, cx))
         } else {
             let weak_app = cx.entity().downgrade();
             let login_el = self.login_view.update(cx, |login, cx| {
