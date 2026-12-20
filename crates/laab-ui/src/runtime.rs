@@ -72,6 +72,9 @@ impl TokioBridge {
                     }
                     Err(RecvError::Lagged(skipped)) => {
                         tracing::warn!("CoreEvent broadcast lagged; skipped {skipped} events");
+                        if tx.send(CoreEvent::ChatsChanged).is_err() {
+                            break;
+                        }
                     }
                     Err(RecvError::Closed) => break,
                 }

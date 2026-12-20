@@ -5,8 +5,8 @@ use tokio::sync::broadcast;
 
 use crate::model::Session;
 
-/// Default buffer size for [`EventBus`].
-pub const DEFAULT_CAPACITY: usize = 256;
+/// Default buffer size for [`EventBus`]. Large enough to absorb initial LINE sync bursts.
+pub const DEFAULT_CAPACITY: usize = 2048;
 
 /// Events pushed from `laab-core` to any UI or headless consumer.
 #[allow(clippy::large_enum_variant)]

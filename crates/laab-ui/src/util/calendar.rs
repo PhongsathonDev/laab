@@ -119,6 +119,7 @@ pub fn naive_to_local_ms(dt: NaiveDateTime) -> i64 {
 }
 
 /// Converts a `"YYYY-MM-DD"` key and optional `"HH:MM"` time into local epoch ms.
+#[allow(dead_code)]
 pub fn local_datetime_ms(date: &str, time: &str) -> Option<i64> {
     let d = parse_day_key(date)?;
     let t = NaiveTime::parse_from_str(time.trim(), "%H:%M")

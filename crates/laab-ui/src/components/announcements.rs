@@ -105,6 +105,7 @@ pub fn render_announcements_bar(
         .id("announcements-bar")
         .flex_shrink_0()
         .w_full()
+        .overflow_hidden()
         .bg(theme.menu)
         .text_color(theme.menu_text)
         .border_b_1()
@@ -114,6 +115,11 @@ pub fn render_announcements_bar(
         let toggle = callbacks.on_toggle_open.clone();
         let top_ctx = top.clone();
         let on_ctx = callbacks.on_context_menu.clone();
+        let preview_text = top
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         return Some(
             container
                 .child(
@@ -121,6 +127,7 @@ pub fn render_announcements_bar(
                         .id("announcements-collapsed")
                         .h(px(46.0))
                         .w_full()
+                        .overflow_hidden()
                         .px(px(18.0))
                         .cursor_pointer()
                         .flex()
@@ -146,9 +153,10 @@ pub fn render_announcements_bar(
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .truncate()
                                 .text_size(px(13.0))
-                                .child(top.text.clone()),
+                                .child(preview_text),
                         )
                         .when(announcements.len() > 1, |el| {
                             el.child(

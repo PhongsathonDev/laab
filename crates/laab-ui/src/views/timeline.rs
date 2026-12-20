@@ -1208,6 +1208,7 @@ impl TimelineView {
             .flex_1()
             .min_h_0()
             .w_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .child(list_el);
