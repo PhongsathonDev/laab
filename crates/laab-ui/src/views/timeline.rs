@@ -54,7 +54,6 @@ pub enum TimelineEvent {
     Forward(Message),
     Notice(String),
     AnnouncementsChanged,
-    MessagesReloaded,
 }
 
 #[derive(Debug, Clone)]
@@ -646,7 +645,6 @@ impl TimelineView {
         self.refresh_people();
         self.load_reads_local();
         self.load_messages_local(false);
-        cx.emit(TimelineEvent::MessagesReloaded);
         cx.notify();
     }
 

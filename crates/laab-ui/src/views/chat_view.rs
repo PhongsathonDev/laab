@@ -121,12 +121,6 @@ impl ChatView {
                 TimelineEvent::AnnouncementsChanged => {
                     this.reload_announcements(cx);
                 }
-                TimelineEvent::MessagesReloaded => {
-                    let msgs = this.timeline.read(cx).messages().to_vec();
-                    this.in_chat_search.update(cx, |bar, cx| {
-                        bar.update_messages(&msgs, cx);
-                    });
-                }
             }
         })
         .detach();
@@ -293,6 +287,18 @@ impl ChatView {
         self.timeline.update(cx, |tl, cx| {
             tl.reload_messages(chat_id, cx);
         });
+        if self.in_chat_search.read(cx).is_open() {
+            let msgs = self.timeline.read(cx).messages().to_vec();
+            let search = self.in_chat_search.clone();
+            // Spawn on AsyncApp (no ChatView lease held) so InChatSearchBar::update_messages
+            // can emit InChatSearchEvent::Changed back to ChatView without double-leasing.
+            cx.spawn(async move |_, cx| {
+                let _ = search.update(cx, |bar, cx| {
+                    bar.update_messages(&msgs, cx);
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn on_reads_changed(&mut self, chat_id: &str, cx: &mut Context<Self>) {
@@ -321,16 +327,26 @@ impl ChatView {
     pub fn focus_message(&mut self, msg_id: &str, cx: &mut Context<Self>) {
         let found = self.timeline.update(cx, |tl, cx| tl.focus_message(msg_id, cx));
         if !found {
-            cx.emit(ChatViewEvent::Notice(
-                "ไม่พบข้อความต้นฉบับในรายการที่โหลดแล้ว".into(),
-            ));
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(ChatViewEvent::Notice(
+                        "ไม่พบข้อความต้นฉบับในรายการที่โหลดแล้ว".into(),
+                    ));
+                });
+            })
+            .detach();
         }
     }
 
     /// Opens the `Ctrl+F` in-chat search bar and focuses its input.
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.chat.is_none() {
-            cx.emit(ChatViewEvent::Notice("กรุณาเลือกแชทก่อนค้นหาข้อความ".into()));
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(ChatViewEvent::Notice("กรุณาเลือกแชทก่อนค้นหาข้อความ".into()));
+                });
+            })
+            .detach();
             return;
         }
         let msgs = self.timeline.read(cx).messages().to_vec();
@@ -345,7 +361,11 @@ impl ChatView {
     pub fn close_search(&mut self, cx: &mut Context<Self>) -> bool {
         let open = self.in_chat_search.read(cx).is_open();
         if open {
-            self.in_chat_search.update(cx, |bar, cx| bar.close(cx));
+            let search = self.in_chat_search.clone();
+            cx.spawn(async move |_, cx| {
+                let _ = search.update(cx, |bar, cx| bar.close(cx));
+            })
+            .detach();
         }
         open
     }
