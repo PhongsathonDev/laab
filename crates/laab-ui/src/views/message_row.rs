@@ -2,18 +2,25 @@
 //! for text bubbles, notices, date dividers, timestamps, and `ReadMark`.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, ClipboardItem, FontWeight, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window,
+    div, hsla, img, px, rgb,
 };
 use laab_core::model::Message;
 use laab_core::reads::{compare_ids, is_numeric_id};
 
+use crate::components::audio_player::{AudioToggleCallback, render_audio_player};
 use crate::components::avatar::{AvatarProps, render_avatar};
+use crate::components::flex_card::{FlexActionCallback, parse_flex, render_flex_card};
+use crate::components::link_card::{self, preview_url, render_link_card};
 use crate::components::rich_text::{MentionCallback, render_rich_text};
+use crate::image_cache;
+use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 use crate::util::time::{clock, day_header, same_day};
 
@@ -53,6 +60,165 @@ pub enum TimelineRow {
         run_start: bool,
         readers: Vec<ReaderInfo>,
     },
+    PhotoGroup {
+        photos: Vec<Message>,
+        run_start: bool,
+        readers: Vec<ReaderInfo>,
+    },
+}
+
+/// Parsed album card details from a `POSTNOTIFICATION` message's metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlbumCardInfo {
+    pub title: String,
+    pub oid: Option<String>,
+    pub video: bool,
+    pub count: usize,
+    pub aspect: f32,
+}
+
+/// Extracts album card info from `POSTNOTIFICATION` metadata, matching `desktop/src/lib/links.ts`.
+pub fn album_card_info(meta: &BTreeMap<String, String>) -> Option<AlbumCardInfo> {
+    let is_album = meta
+        .get("postEndUrl")
+        .is_some_and(|u| u.contains("/album"))
+        || meta.contains_key("albumName");
+    if !is_album {
+        return None;
+    }
+    let name = meta.get("albumName").map(String::as_str).unwrap_or("");
+    let quoted = if name.is_empty() {
+        String::new()
+    } else {
+        format!(" \"{name}\"")
+    };
+    let title = if meta.get("locKey").map(String::as_str) == Some("BA") {
+        format!("สร้างอัลบั้ม{quoted}")
+    } else {
+        format!("เพิ่มรูปในอัลบั้ม{quoted}")
+    };
+    let oid = meta
+        .get("mediaOid")
+        .filter(|s| !s.is_empty())
+        .cloned();
+    let extra = meta
+        .get("mediaCount")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let count = if oid.is_some() { 1 + extra } else { 0 };
+    let w = meta.get("width").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+    let h = meta.get("height").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+    let aspect = if w > 0.0 && h > 0.0 {
+        (w / h).clamp(0.45, 2.2)
+    } else {
+        0.75
+    };
+    Some(AlbumCardInfo {
+        title,
+        oid,
+        video: meta.get("mediaType").map(String::as_str) == Some("V"),
+        count,
+        aspect,
+    })
+}
+
+/// Parsed location card details from a `LOCATION` message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocationInfo {
+    pub title: String,
+    pub address: Option<String>,
+    pub maps_url: Option<String>,
+}
+
+/// Extracts display text and Google Maps link from a `LOCATION` message.
+pub fn location_info(m: &Message) -> LocationInfo {
+    let meta = &m.metadata;
+    let title = meta
+        .get("TITLE")
+        .or_else(|| meta.get("title"))
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let t = m.text.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        })
+        .unwrap_or_else(|| "ตำแหน่งที่ตั้ง".into());
+    let address = meta
+        .get("ADDRESS")
+        .or_else(|| meta.get("address"))
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let lat = meta.get("LATITUDE").or_else(|| meta.get("latitude")).map(String::as_str);
+    let lng = meta.get("LONGITUDE").or_else(|| meta.get("longitude")).map(String::as_str);
+    let maps_url = match (lat, lng) {
+        (Some(la), Some(lo)) if !la.is_empty() && !lo.is_empty() => {
+            Some(format!("https://www.google.com/maps?q={la},{lo}"))
+        }
+        _ => meta
+            .get("URL")
+            .or_else(|| meta.get("url"))
+            .filter(|s| s.starts_with("http"))
+            .cloned(),
+    };
+    LocationInfo {
+        title,
+        address,
+        maps_url,
+    }
+}
+
+/// Formats byte counts for file attachment cards (e.g. `"245 KB"`, `"3.2 MB"`).
+pub fn format_file_size(bytes: i64) -> String {
+    if bytes <= 0 {
+        return String::new();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn call_kind_is_video(m: &Message) -> bool {
+    m.metadata
+        .get("TYPE")
+        .or_else(|| m.metadata.get("voipType"))
+        .map(String::as_str)
+        == Some("V")
+        || m.metadata
+            .get("GC_MEDIA_TYPE")
+            .map(String::as_str)
+            == Some("VIDEO")
+}
+
+/// Opens a file with the OS default application (non-blocking).
+pub fn open_local_path(path: &Path) -> std::io::Result<()> {
+    open::that_detached(path)
+}
+
+/// Reveals a file in Windows Explorer (`explorer /select,<path>`).
+pub fn reveal_in_explorer(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        open::that_detached(path.parent().unwrap_or(path))
+    }
 }
 
 /// Call content summary for Phase 8 text-level fallback bubbles.
@@ -338,6 +504,55 @@ pub fn build_rows(
             .unwrap_or_default();
         readers.sort_by(|a, b| a.name.cmp(&b.name));
 
+        // Group consecutive IMAGE messages from the same sender within the same minute
+        // into a 2-column PhotoGrid, matching LINE's timeline behavior.
+        if m.content_type == "IMAGE"
+            && m.unsent == 0
+            && !day_start
+            && !prev_notice
+            && let Some(prev_msg) = prev
+            && prev_msg.content_type == "IMAGE"
+            && prev_msg.mine == m.mine
+            && (m.mine || prev_msg.sender_id == m.sender_id)
+            && minute_bucket(prev_msg.created_time) == minute_bucket(m.created_time)
+            && unread_from != Some(m.id.as_str())
+        {
+            match rows.last_mut() {
+                Some(TimelineRow::PhotoGroup {
+                    photos,
+                    readers: group_readers,
+                    ..
+                }) => {
+                    photos.push(m.clone());
+                    *group_readers = readers;
+                }
+                Some(TimelineRow::Message {
+                    message,
+                    run_start: first_run,
+                    readers: _,
+                }) => {
+                    let first = (**message).clone();
+                    let rs = *first_run;
+                    rows.pop();
+                    rows.push(TimelineRow::PhotoGroup {
+                        photos: vec![first, m.clone()],
+                        run_start: rs,
+                        readers,
+                    });
+                }
+                _ => {
+                    rows.push(TimelineRow::Message {
+                        message: Box::new(m.clone()),
+                        run_start,
+                        readers,
+                    });
+                }
+            }
+            prev = Some(m);
+            prev_notice = false;
+            continue;
+        }
+
         rows.push(TimelineRow::Message {
             message: Box::new(m.clone()),
             run_start,
@@ -368,20 +583,32 @@ pub fn copyable_text(m: &Message) -> String {
     }
 }
 
+/// Shared UI callback for opening or revealing a file attachment (`reveal = true` for Explorer).
+pub type FileOpenCallback = Rc<dyn Fn(Message, bool, &mut Window, &mut App)>;
+
 /// Callbacks for interactive elements inside a message row.
 #[derive(Clone)]
 pub struct RowCallbacks {
     pub on_copy: StringCallback,
     pub on_mention: MentionCallback,
     pub on_toggle_readers: StringCallback,
+    pub on_open_viewer: StringCallback,
+    pub on_open_file: FileOpenCallback,
+    pub on_audio_toggle: AudioToggleCallback,
+    pub on_flex_action: FlexActionCallback,
+    pub on_focus_message: StringCallback,
 }
 
 /// Context passed when rendering a single [`TimelineRow`].
 pub struct RowRenderContext<'a> {
     pub theme: Theme,
     pub is_group: bool,
+    pub demo: bool,
+    pub bridge: Option<&'a TokioBridge>,
+    pub media_dir: Option<&'a Path>,
     pub open_readers_msg_id: Option<&'a str>,
     pub name_for: &'a dyn Fn(&str) -> String,
+    pub find_message: &'a dyn Fn(&str) -> Option<Message>,
     pub callbacks: &'a RowCallbacks,
 }
 
@@ -460,12 +687,34 @@ pub fn render_timeline_row(row: &TimelineRow, ctx: &RowRenderContext<'_>, cx: &m
             run_start,
             readers,
         } => render_message_row(message, *run_start, readers, ctx, cx),
+
+        TimelineRow::PhotoGroup {
+            photos,
+            run_start,
+            readers,
+        } => render_photo_group_row(photos, *run_start, readers, ctx, cx),
+    }
+}
+
+fn is_standalone_surface(m: &Message) -> bool {
+    if is_sealed_unreadable(m) {
+        return false;
+    }
+    match m.content_type.as_str() {
+        "STICKER" | "IMAGE" | "VIDEO" | "FILE" | "CONTACT" => true,
+        "FLEX" => parse_flex(m.metadata.get("FLEX_JSON").map(String::as_str)).is_some(),
+        "RICH" => m
+            .metadata
+            .get("DOWNLOAD_URL")
+            .is_some_and(|u| u.starts_with("http")),
+        _ => false,
     }
 }
 
 fn render_bubble_content(
     m: &Message,
     ctx: &RowRenderContext<'_>,
+    cx: &mut App,
 ) -> AnyElement {
     let theme = ctx.theme;
     let text_color = if m.mine {
@@ -495,24 +744,44 @@ fn render_bubble_content(
     }
 
     match m.content_type.as_str() {
-        "CALL" => div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .text_size(px(13.5))
-            .text_color(text_color)
-            .child("📞")
-            .child(call_bubble_label(m))
-            .into_any_element(),
-        "IMAGE" => placeholder_line("🖼 รูปภาพ (จะแสดงรูปจริงใน Phase 9)", text_color),
-        "VIDEO" => placeholder_line("🎬 วิดีโอ (จะแสดงใน Phase 9)", text_color),
-        "AUDIO" => placeholder_line("🎵 ข้อความเสียง (จะเล่นได้ใน Phase 9)", text_color),
-        "STICKER" => placeholder_line("😊 สติกเกอร์ (จะแสดงใน Phase 9)", text_color),
-        "FILE" => {
-            let label = m.file_name.as_deref().unwrap_or("ไฟล์แนบ");
-            placeholder_line(&format!("📄 {label}"), text_color)
+        "CALL" => {
+            let icon = if call_kind_is_video(m) { "📹" } else { "📞" };
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(3.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .text_size(px(13.5))
+                .text_color(text_color)
+                .child(div().text_size(px(16.0)).child(icon))
+                .child(call_bubble_label(m))
+                .into_any_element()
         }
+        "IMAGE" => render_media_image(m, ctx, cx),
+        "VIDEO" => render_media_video(m, ctx, cx),
+        "AUDIO" => {
+            let dur = m
+                .duration_ms
+                .filter(|d| *d > 0)
+                .map(|d| d as u64);
+            render_audio_player(
+                &m.id,
+                dur,
+                m.mine,
+                theme,
+                ctx.callbacks.on_audio_toggle.clone(),
+                cx,
+            )
+        }
+        "STICKER" => render_sticker(m, theme, cx),
+        "FILE" => render_file_card(m, ctx),
+        "LOCATION" => render_location_card(m, text_color, theme),
         "FLEX" => {
+            if let Some(root) = parse_flex(m.metadata.get("FLEX_JSON").map(String::as_str)) {
+                return render_flex_card(&m.id, &root, ctx.callbacks.on_flex_action.clone(), cx);
+            }
             let alt = m
                 .metadata
                 .get("ALT_TEXT")
@@ -521,34 +790,61 @@ fn render_bubble_content(
                 .unwrap_or("ข้อความ Flex");
             placeholder_line(&format!("▤ {alt}"), text_color)
         }
-        "POSTNOTIFICATION" => {
-            let label = if let Some(name) = m.metadata.get("albumName") {
-                let prefix = if m.metadata.get("locKey").map(String::as_str) == Some("BA") {
-                    "สร้างอัลบั้ม"
-                } else {
-                    "เพิ่มรูปในอัลบั้ม"
-                };
-                format!("🗂 {prefix} \"{name}\"")
-            } else {
-                format!(
-                    "📝 {}",
-                    m.metadata
-                        .get("text")
-                        .map(String::as_str)
-                        .unwrap_or("โพสต์ในกลุ่ม")
-                )
-            };
-            placeholder_line(&label, text_color)
-        }
-        "CONTACT" => {
-            let name = m
-                .metadata
-                .get("displayName")
-                .map(String::as_str)
-                .unwrap_or("ผู้ติดต่อ");
-            placeholder_line(&format!("👤 ผู้ติดต่อ: {name}"), text_color)
-        }
+        "POSTNOTIFICATION" => render_post_notification(m, text_color, ctx, cx),
+        "CONTACT" => render_contact_card(m, theme, cx),
         "RICH" => {
+            if let Some(url) = m
+                .metadata
+                .get("DOWNLOAD_URL")
+                .filter(|u| u.starts_with("http"))
+            {
+                let on_copy = ctx.callbacks.on_copy.clone();
+                let open_url = m
+                    .metadata
+                    .get("LINK_URL")
+                    .cloned()
+                    .unwrap_or_else(|| url.clone());
+                let body: AnyElement = if let Some(ri) = image_cache::get_remote_url(url, cx) {
+                    img(ImageSource::Render(ri))
+                        .max_w(px(300.0))
+                        .max_h(px(300.0))
+                        .object_fit(ObjectFit::Contain)
+                        .rounded(px(8.0))
+                        .into_any_element()
+                } else {
+                    let alt = m
+                        .metadata
+                        .get("ALT_TEXT")
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("ข้อความรูปภาพ");
+                    div()
+                        .w(px(220.0))
+                        .h(px(120.0))
+                        .rounded(px(8.0))
+                        .bg(theme.incoming)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(12.0))
+                        .text_size(px(12.5))
+                        .text_color(theme.secondary)
+                        .child(alt.to_string())
+                        .into_any_element()
+                };
+                return div()
+                    .id(format!("rich-{}", m.id))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if open_url.starts_with("http") {
+                            cx.open_url(&open_url);
+                        } else {
+                            on_copy("ไม่มีลิงก์ปลายทาง".into(), window, cx);
+                        }
+                    })
+                    .child(body)
+                    .into_any_element();
+            }
             let alt = m
                 .metadata
                 .get("ALT_TEXT")
@@ -567,26 +863,811 @@ fn render_bubble_content(
                     .child("ไม่สามารถแสดงข้อความนี้ใน LAAB")
                     .into_any_element();
             }
+            let mut col = div().flex().flex_col().min_w_0();
+            if let Some(reply_id) = m.reply_to.as_deref() {
+                col = col.child(render_reply_quote(reply_id, m.mine, text_color, ctx, cx));
+            }
             let body = if m.text.is_empty() {
                 m.content_type.to_lowercase()
             } else {
                 m.text.clone()
             };
             let rt_id = format!("rt-{}", m.id);
-            div()
-                .text_size(px(13.5))
-                .line_height(px(19.0))
-                .text_color(text_color)
-                .child(render_rich_text(
-                    rt_id,
-                    &body,
-                    &m.mentions,
-                    m.mine,
-                    theme,
-                    Some(ctx.callbacks.on_mention.clone()),
-                ))
-                .into_any_element()
+            col = col.child(
+                div()
+                    .text_size(px(13.5))
+                    .line_height(px(19.0))
+                    .text_color(text_color)
+                    .child(render_rich_text(
+                        rt_id,
+                        &body,
+                        &m.mentions,
+                        m.mine,
+                        theme,
+                        Some(ctx.callbacks.on_mention.clone()),
+                    )),
+            );
+            if m.content_type == "NONE"
+                && m.unsent == 0
+                && let Some(url) = preview_url(&m.text)
+                && let Some(preview) = link_card::get_or_fetch(&url, ctx.demo, ctx.bridge, cx)
+            {
+                col = col.child(render_link_card(&m.id, &preview, m.mine, theme, cx));
+            }
+            col.into_any_element()
         }
+    }
+}
+
+fn render_media_image(m: &Message, ctx: &RowRenderContext<'_>, cx: &mut App) -> AnyElement {
+    let theme = ctx.theme;
+    let msg_id = m.id.clone();
+    let on_open = ctx.callbacks.on_open_viewer.clone();
+    let body: AnyElement = if let Some(render_image) = image_cache::get_message_image(m, false, cx)
+    {
+        img(ImageSource::Render(render_image))
+            .max_w(px(260.0))
+            .max_h(px(280.0))
+            .object_fit(ObjectFit::Cover)
+            .rounded(px(4.0))
+            .bg(theme.incoming)
+            .into_any_element()
+    } else {
+        div()
+            .w(px(200.0))
+            .h(px(140.0))
+            .rounded(px(4.0))
+            .bg(theme.incoming)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .text_color(theme.secondary)
+            .child(div().text_size(px(24.0)).child("🖼"))
+            .child(div().text_size(px(12.0)).child("รูปภาพ"))
+            .into_any_element()
+    };
+
+    div()
+        .id(format!("media-img-{}", m.id))
+        .overflow_hidden()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.92))
+        .on_click(move |_, window, cx| {
+            on_open(msg_id.clone(), window, cx);
+        })
+        .child(body)
+        .into_any_element()
+}
+
+fn render_media_video(m: &Message, ctx: &RowRenderContext<'_>, cx: &mut App) -> AnyElement {
+    let theme = ctx.theme;
+    let msg = m.clone();
+    let on_open_file = ctx.callbacks.on_open_file.clone();
+    let thumb = image_cache::get_message_image(m, false, cx);
+
+    let bg_el: AnyElement = if let Some(ri) = thumb {
+        img(ImageSource::Render(ri))
+            .w(px(240.0))
+            .h(px(160.0))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        div()
+            .w(px(220.0))
+            .h(px(140.0))
+            .bg(theme.incoming)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .text_color(theme.secondary)
+            .child(div().text_size(px(24.0)).child("🎬"))
+            .child(div().text_size(px(12.0)).child("วิดีโอ"))
+            .into_any_element()
+    };
+
+    let mut frame = div()
+        .id(format!("media-vid-{}", m.id))
+        .relative()
+        .overflow_hidden()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.92))
+        .on_click(move |_, window, cx| {
+            on_open_file(msg.clone(), false, window, cx);
+        })
+        .child(bg_el)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(44.0))
+                        .rounded_full()
+                        .bg(hsla(0.0, 0.0, 0.0, 0.5))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(18.0))
+                        .text_color(rgb(0xffffff))
+                        .child("▶"),
+                ),
+        );
+
+    if let Some(ms) = m.duration_ms.filter(|d| *d > 0) {
+        frame = frame.child(
+            div()
+                .absolute()
+                .right(px(6.0))
+                .bottom(px(6.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(hsla(0.0, 0.0, 0.0, 0.65))
+                .text_size(px(11.0))
+                .text_color(rgb(0xffffff))
+                .child(format_duration(ms)),
+        );
+    }
+
+    frame.into_any_element()
+}
+
+fn render_sticker(m: &Message, theme: Theme, cx: &mut App) -> AnyElement {
+    if let Some(sid) = m.sticker_id.as_deref()
+        && !sid.is_empty()
+        && let Some(ri) = image_cache::get_sticker(sid, cx)
+    {
+        return img(ImageSource::Render(ri))
+            .max_w(px(140.0))
+            .max_h(px(140.0))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element();
+    }
+    div()
+        .px(px(12.0))
+        .py(px(16.0))
+        .rounded(px(12.0))
+        .bg(theme.incoming)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(2.0))
+        .text_color(theme.secondary)
+        .child(div().text_size(px(26.0)).child("😊"))
+        .child(div().text_size(px(11.5)).child("สติกเกอร์"))
+        .into_any_element()
+}
+
+fn render_file_card(m: &Message, ctx: &RowRenderContext<'_>) -> AnyElement {
+    let theme = ctx.theme;
+    let name = m.file_name.as_deref().unwrap_or("ไฟล์แนบ").to_string();
+    let size_text = m.file_size.map(format_file_size).unwrap_or_default();
+    let has_local = m
+        .file_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p).exists());
+    let status = if has_local {
+        "คลิกเพื่อเปิด"
+    } else {
+        "คลิกเพื่อดาวน์โหลด"
+    };
+    let caption = if size_text.is_empty() {
+        status.to_string()
+    } else {
+        format!("{size_text} • {status}")
+    };
+
+    let msg_open = m.clone();
+    let on_open = ctx.callbacks.on_open_file.clone();
+    let mut card = div()
+        .id(format!("file-card-{}", m.id))
+        .w(px(260.0))
+        .p(px(12.0))
+        .rounded(px(14.0))
+        .bg(theme.incoming)
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .hover(|s| s.opacity(0.92))
+        .on_click(move |_, window, cx| {
+            on_open(msg_open.clone(), false, window, cx);
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(40.0))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .bg(theme.chat)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(18.0))
+                        .child("📄"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary)
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.secondary)
+                                .child(caption),
+                        ),
+                ),
+        );
+
+    if has_local {
+        let msg_reveal = m.clone();
+        let on_reveal = ctx.callbacks.on_open_file.clone();
+        card = card.child(
+            div()
+                .id(format!("file-reveal-{}", m.id))
+                .self_start()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded_full()
+                .bg(theme.chat)
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .text_color(theme.primary)
+                .hover(|s| s.opacity(0.85))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_reveal(msg_reveal.clone(), true, window, cx);
+                })
+                .child("แสดงใน Explorer"),
+        );
+    }
+
+    card.into_any_element()
+}
+
+fn render_location_card(m: &Message, text_color: gpui::Hsla, theme: Theme) -> AnyElement {
+    let info = location_info(m);
+    let maps_url = info.maps_url.clone();
+    let mut card = div()
+        .id(format!("loc-{}", m.id))
+        .w(px(240.0))
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .child(
+            div()
+                .size(px(36.0))
+                .flex_shrink_0()
+                .rounded(px(8.0))
+                .bg(if m.mine {
+                    hsla(0.0, 0.0, 0.0, 0.1)
+                } else {
+                    theme.chat
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(18.0))
+                .child("📍"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_color)
+                        .truncate()
+                        .child(info.title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(text_color)
+                        .opacity(0.75)
+                        .truncate()
+                        .child(info.address.unwrap_or_else(|| "เปิดดูในแผนที่".into())),
+                ),
+        );
+
+    if let Some(url) = maps_url {
+        card = card.cursor_pointer().on_click(move |_, _window, cx| {
+            cx.open_url(&url);
+        });
+    }
+    card.into_any_element()
+}
+
+fn render_post_notification(
+    m: &Message,
+    text_color: gpui::Hsla,
+    ctx: &RowRenderContext<'_>,
+    cx: &mut App,
+) -> AnyElement {
+    let divider_color = if m.mine {
+        hsla(0.0, 0.0, 0.0, 0.15)
+    } else {
+        ctx.theme.separator
+    };
+    let on_copy = ctx.callbacks.on_copy.clone();
+
+    if let Some(card) = album_card_info(&m.metadata) {
+        let mut inner = div()
+            .w(px(210.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_color)
+                    .child(card.title.clone()),
+            );
+
+        // In demo mode, album card points at `photo.svg` in media dir.
+        let demo_thumb = if ctx.demo && card.oid.as_deref() == Some("demo-whiteboard") {
+            ctx.media_dir
+                .map(|d| d.join("photo.svg"))
+                .and_then(|p| image_cache::get_local_file(&p, cx))
+        } else {
+            None
+        };
+        if let Some(ri) = demo_thumb {
+            let h = (184.0 / card.aspect).clamp(90.0, 200.0);
+            inner = inner.child(
+                div()
+                    .relative()
+                    .w(px(184.0))
+                    .h(px(h))
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.1))
+                    .child(
+                        img(ImageSource::Render(ri))
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Cover),
+                    ),
+            );
+        }
+
+        if card.count > 0 {
+            inner = inner.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(text_color)
+                    .opacity(0.65)
+                    .child(format!("ทั้งหมด {} รายการ", card.count)),
+            );
+        }
+        let on_copy_album = on_copy.clone();
+        inner = inner.child(
+            div()
+                .id(format!("album-open-{}", m.id))
+                .pt(px(5.0))
+                .border_t_1()
+                .border_color(divider_color)
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.5))
+                .text_color(text_color)
+                .on_click(move |_, window, cx| {
+                    on_copy_album("หน้าต่างอัลบั้มยังไม่เปิดใช้งานในเวอร์ชัน Windows นี้".into(), window, cx);
+                })
+                .child("ดูอัลบั้ม")
+                .child("›"),
+        );
+        return inner.into_any_element();
+    }
+
+    let text = m
+        .metadata
+        .get("text")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("โพสต์ในกลุ่ม");
+    let mut inner = div()
+        .min_w(px(200.0))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(div().text_size(px(13.0)).text_color(text_color).child(text.to_string()));
+    if m.metadata.contains_key("postEndUrl") {
+        inner = inner.child(
+            div()
+                .id(format!("note-open-{}", m.id))
+                .pt(px(5.0))
+                .border_t_1()
+                .border_color(divider_color)
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.5))
+                .text_color(text_color)
+                .on_click(move |_, window, cx| {
+                    on_copy("หน้าต่างโน้ตยังไม่เปิดใช้งานในเวอร์ชัน Windows นี้".into(), window, cx);
+                })
+                .child("ดูโน้ต")
+                .child("›"),
+        );
+    }
+    inner.into_any_element()
+}
+
+fn render_contact_card(m: &Message, theme: Theme, cx: &mut App) -> AnyElement {
+    let mid = m.metadata.get("mid").map(String::as_str).unwrap_or("");
+    let name = m
+        .metadata
+        .get("displayName")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ผู้ติดต่อ");
+    div()
+        .id(format!("contact-{}", m.id))
+        .max_w(px(280.0))
+        .py(px(8.0))
+        .pl(px(10.0))
+        .pr(px(14.0))
+        .rounded(px(16.5))
+        .bg(theme.incoming)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(render_avatar(
+            AvatarProps::new(if mid.is_empty() { &m.id } else { mid }, name, 38.0)
+                .badge_border(theme.incoming),
+            theme,
+            cx,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.5))
+                .text_color(theme.primary)
+                .child(name.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(16.0))
+                .text_color(theme.secondary)
+                .child("›"),
+        )
+        .into_any_element()
+}
+
+fn render_reply_quote(
+    reply_id: &str,
+    mine: bool,
+    text_color: gpui::Hsla,
+    ctx: &RowRenderContext<'_>,
+    cx: &mut App,
+) -> AnyElement {
+    let border_color = if mine {
+        hsla(0.0, 0.0, 0.0, 0.16)
+    } else {
+        ctx.theme.separator
+    };
+    let Some(orig) = (ctx.find_message)(reply_id).filter(|o| o.unsent == 0) else {
+        return div()
+            .mb(px(6.0))
+            .pb(px(5.0))
+            .border_b_1()
+            .border_color(border_color)
+            .text_size(px(12.0))
+            .text_color(text_color)
+            .opacity(0.68)
+            .child("(ไม่สามารถโหลดข้อความต้นฉบับได้)")
+            .into_any_element();
+    };
+    let sender_id = orig.sender_id.as_deref().unwrap_or("");
+    let who = if orig.mine {
+        (ctx.name_for)("me")
+    } else if sender_id.is_empty() {
+        "สมาชิก".into()
+    } else {
+        (ctx.name_for)(sender_id)
+    };
+    let snippet = match orig.content_type.as_str() {
+        "IMAGE" => "รูปภาพ".into(),
+        "VIDEO" => "วิดีโอ".into(),
+        "STICKER" => "สติกเกอร์".into(),
+        "FILE" => orig.file_name.clone().unwrap_or_else(|| "ไฟล์".into()),
+        "AUDIO" => "ข้อความเสียง".into(),
+        "CONTACT" => format!(
+            "ผู้ติดต่อ: {}",
+            orig.metadata.get("displayName").map(String::as_str).unwrap_or("")
+        ),
+        _ if is_sealed_unreadable(&orig) => "Letter Sealing".into(),
+        _ => orig.text.clone(),
+    };
+    let thumb = match orig.content_type.as_str() {
+        "IMAGE" | "VIDEO" => image_cache::get_message_image(&orig, false, cx),
+        "STICKER" => orig
+            .sticker_id
+            .as_deref()
+            .and_then(|sid| image_cache::get_sticker(sid, cx)),
+        _ => None,
+    };
+
+    let focus_id = orig.id.clone();
+    let on_focus = ctx.callbacks.on_focus_message.clone();
+    let mut row = div()
+        .id(format!("reply-quote-{}", orig.id))
+        .mb(px(6.0))
+        .pb(px(5.0))
+        .border_b_1()
+        .border_color(border_color)
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .on_click(move |_, window, cx| {
+            on_focus(focus_id.clone(), window, cx);
+        })
+        .child(render_avatar(
+            AvatarProps::new(if orig.mine { "me" } else { sender_id }, &who, 20.0),
+            ctx.theme,
+            cx,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_color)
+                        .child(who),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(text_color)
+                        .opacity(0.75)
+                        .child(snippet),
+                ),
+        );
+
+    if let Some(ri) = thumb {
+        row = row.child(
+            img(ImageSource::Render(ri))
+                .size(px(34.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .object_fit(ObjectFit::Cover),
+        );
+    }
+
+    row.into_any_element()
+}
+
+fn render_photo_group_row(
+    photos: &[Message],
+    run_start: bool,
+    readers: &[ReaderInfo],
+    ctx: &RowRenderContext<'_>,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(first) = photos.first() else {
+        return div().into_any_element();
+    };
+    let last = photos.last().unwrap_or(first);
+    let theme = ctx.theme;
+    let time_str = clock(last.created_time);
+    let odd = photos.len() % 2 == 1;
+
+    let mut grid = div()
+        .w(px(300.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .rounded(px(4.0))
+        .overflow_hidden();
+
+    let mut i = 0usize;
+    while i < photos.len() {
+        let is_last_odd = odd && i == photos.len() - 1;
+        if is_last_odd {
+            let p = &photos[i];
+            let pid = p.id.clone();
+            let on_open = ctx.callbacks.on_open_viewer.clone();
+            let cell = match image_cache::get_message_image(p, false, cx) {
+                Some(ri) => img(ImageSource::Render(ri))
+                    .w(px(300.0))
+                    .h(px(150.0))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => div()
+                    .w(px(300.0))
+                    .h(px(150.0))
+                    .bg(theme.incoming)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme.secondary)
+                    .child("🖼")
+                    .into_any_element(),
+            };
+            grid = grid.child(
+                div()
+                    .id(format!("grid-img-{}", p.id))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.92))
+                    .on_click(move |_, window, cx| {
+                        on_open(pid.clone(), window, cx);
+                    })
+                    .child(cell),
+            );
+            i += 1;
+        } else {
+            let mut pair = div().flex().flex_row().gap(px(2.0));
+            for p in &photos[i..(i + 2).min(photos.len())] {
+                let pid = p.id.clone();
+                let on_open = ctx.callbacks.on_open_viewer.clone();
+                let cell = match image_cache::get_message_image(p, false, cx) {
+                    Some(ri) => img(ImageSource::Render(ri))
+                        .w(px(149.0))
+                        .h(px(149.0))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    None => div()
+                        .w(px(149.0))
+                        .h(px(149.0))
+                        .bg(theme.incoming)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme.secondary)
+                        .child("🖼")
+                        .into_any_element(),
+                };
+                pair = pair.child(
+                    div()
+                        .id(format!("grid-img-{}", p.id))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.92))
+                        .on_click(move |_, window, cx| {
+                            on_open(pid.clone(), window, cx);
+                        })
+                        .child(cell),
+                );
+            }
+            grid = grid.child(pair);
+            i += 2;
+        }
+    }
+
+    let mut meta = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .justify_end()
+        .gap(px(1.0))
+        .pb(px(2.0));
+    meta = if first.mine {
+        meta.items_end()
+    } else {
+        meta.items_start()
+    };
+    if first.mine
+        && let Some(read_el) = render_read_mark(&last.id, readers, ctx, cx)
+    {
+        meta = meta.child(read_el);
+    }
+    meta = meta.child(
+        div()
+            .text_size(px(11.0))
+            .text_color(theme.secondary)
+            .child(time_str),
+    );
+
+    let top_pad = if run_start { 14.0 } else { 6.0 };
+    if first.mine {
+        div()
+            .w_full()
+            .px(px(18.0))
+            .pl(px(56.0))
+            .pt(px(top_pad))
+            .flex()
+            .flex_row()
+            .justify_end()
+            .items_end()
+            .gap(px(6.0))
+            .child(meta)
+            .child(grid)
+            .into_any_element()
+    } else {
+        let sender_id = first.sender_id.as_deref().unwrap_or("");
+        let sender_name = (ctx.name_for)(sender_id);
+        let avatar_slot = if run_start && !sender_id.is_empty() {
+            div()
+                .w(px(38.0))
+                .flex_shrink_0()
+                .child(render_avatar(
+                    AvatarProps::new(sender_id, &sender_name, 38.0).badge_border(theme.chat),
+                    theme,
+                    cx,
+                ))
+        } else {
+            div().w(px(38.0)).flex_shrink_0()
+        };
+        let mut col = div().flex().flex_col().min_w_0();
+        if run_start && ctx.is_group && !sender_id.is_empty() {
+            col = col.child(
+                div()
+                    .mb(px(3.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.secondary)
+                    .child(sender_name),
+            );
+        }
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(6.0))
+                .child(grid)
+                .child(meta),
+        );
+        div()
+            .w_full()
+            .px(px(18.0))
+            .pr(px(56.0))
+            .pt(px(top_pad))
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(8.0))
+            .child(avatar_slot)
+            .child(col)
+            .into_any_element()
     }
 }
 
@@ -709,34 +1790,48 @@ fn render_message_row(
     let bg = if m.mine { theme.outgoing } else { theme.incoming };
     let copy_text = copyable_text(m);
     let can_copy = !copy_text.is_empty();
+    let content = render_bubble_content(m, ctx, cx);
 
-    let mut bubble = div()
-        .id(format!("bubble-{}", m.id))
-        .max_w(px(420.0))
-        .min_w_0()
-        .px(px(13.0))
-        .py(px(7.0))
-        .rounded(px(16.5))
-        .bg(bg);
-
-    if run_start {
-        if m.mine {
-            bubble = bubble.rounded_tr(px(4.0));
-        } else {
-            bubble = bubble.rounded_tl(px(4.0));
+    let bubble: AnyElement = if is_standalone_surface(m) {
+        let mut el = div().id(format!("bubble-{}", m.id)).min_w_0();
+        if can_copy {
+            let on_copy = ctx.callbacks.on_copy.clone();
+            let text_to_copy = copy_text.clone();
+            el = el.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
+                on_copy("คัดลอกข้อความแล้ว".into(), window, cx);
+            });
         }
-    }
+        el.child(content).into_any_element()
+    } else {
+        let mut el = div()
+            .id(format!("bubble-{}", m.id))
+            .max_w(px(420.0))
+            .min_w_0()
+            .px(px(13.0))
+            .py(px(7.0))
+            .rounded(px(16.5))
+            .bg(bg);
 
-    if can_copy {
-        let on_copy = ctx.callbacks.on_copy.clone();
-        let text_to_copy = copy_text.clone();
-        bubble = bubble.on_mouse_down(MouseButton::Right, move |_, window, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
-            on_copy("คัดลอกข้อความแล้ว".into(), window, cx);
-        });
-    }
+        if run_start {
+            if m.mine {
+                el = el.rounded_tr(px(4.0));
+            } else {
+                el = el.rounded_tl(px(4.0));
+            }
+        }
 
-    let bubble = bubble.child(render_bubble_content(m, ctx));
+        if can_copy {
+            let on_copy = ctx.callbacks.on_copy.clone();
+            let text_to_copy = copy_text.clone();
+            el = el.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
+                on_copy("คัดลอกข้อความแล้ว".into(), window, cx);
+            });
+        }
+
+        el.child(content).into_any_element()
+    };
 
     // Read mark & timestamp column beside the bubble.
     let mut meta = div()
@@ -948,5 +2043,56 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ev_info.text, "เรา เพิ่ม นนท์, ขิม เข้ากลุ่ม");
+    }
+
+    #[test]
+    fn groups_consecutive_images_within_same_minute() {
+        let t = 1_760_000_000_000.0;
+        let mut img1 = make_msg("i1", "u1", "", t);
+        img1.content_type = "IMAGE".into();
+        let mut img2 = make_msg("i2", "u1", "", t + 5_000.0);
+        img2.content_type = "IMAGE".into();
+        let mut img3 = make_msg("i3", "u1", "", t + 10_000.0);
+        img3.content_type = "IMAGE".into();
+
+        let rows = build_rows(&[img1, img2, img3], &HashMap::new(), "me", None, &|_| "A".into());
+        assert_eq!(rows.len(), 2);
+        match &rows[1] {
+            TimelineRow::PhotoGroup { photos, .. } => assert_eq!(photos.len(), 3),
+            other => panic!("expected PhotoGroup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn formats_file_sizes_and_location_and_album_cards() {
+        assert_eq!(format_file_size(0), "");
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2 KB");
+        assert_eq!(format_file_size(3 * 1024 * 1024 + 200_000), "3.2 MB");
+
+        let mut loc_meta = BTreeMap::new();
+        loc_meta.insert("TITLE".into(), "Siam Paragon".into());
+        loc_meta.insert("ADDRESS".into(), "Bangkok".into());
+        loc_meta.insert("LATITUDE".into(), "13.746".into());
+        loc_meta.insert("LONGITUDE".into(), "100.534".into());
+        let loc_msg = Message {
+            content_type: "LOCATION".into(),
+            metadata: loc_meta,
+            ..make_msg("l1", "u1", "", 1_760_000_000_000.0)
+        };
+        let loc = location_info(&loc_msg);
+        assert_eq!(loc.title, "Siam Paragon");
+        assert_eq!(loc.maps_url.as_deref(), Some("https://www.google.com/maps?q=13.746,100.534"));
+
+        let mut album_meta = BTreeMap::new();
+        album_meta.insert("albumName".into(), "Workshop".into());
+        album_meta.insert("locKey".into(), "BA".into());
+        album_meta.insert("mediaOid".into(), "demo-whiteboard".into());
+        album_meta.insert("mediaCount".into(), "3".into());
+        album_meta.insert("width".into(), "520".into());
+        album_meta.insert("height".into(), "340".into());
+        let album = album_card_info(&album_meta).unwrap();
+        assert_eq!(album.title, "สร้างอัลบั้ม \"Workshop\"");
+        assert_eq!(album.count, 4);
     }
 }

@@ -2,10 +2,12 @@
 //! [`gpui::RenderImage`] textures on a background Tokio pool.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use gpui::{App, BorrowAppContext, Global, Image, ImageFormat, RenderImage, SvgRenderer};
+use laab_core::model::Message;
 use laab_core::service::LaabService;
 use lru::LruCache;
 
@@ -22,6 +24,8 @@ pub enum ImageKey {
     MediaThumb(String),
     MediaFull(String),
     Sticker(String),
+    LocalFile(PathBuf),
+    RemoteUrl(String),
 }
 
 /// Estimates the decoded RGBA/BGRA memory footprint of a [`RenderImage`].
@@ -148,10 +152,10 @@ impl ImageCache {
         }
         while self.current_bytes.saturating_add(bytes) > self.max_bytes && !self.entries.is_empty()
         {
-            if let Some((evicted_key, _)) = self.entries.pop_lru() {
-                if let Some(evicted_bytes) = self.sizes.remove(&evicted_key) {
-                    self.current_bytes = self.current_bytes.saturating_sub(evicted_bytes);
-                }
+            if let Some((evicted_key, _)) = self.entries.pop_lru()
+                && let Some(evicted_bytes) = self.sizes.remove(&evicted_key)
+            {
+                self.current_bytes = self.current_bytes.saturating_sub(evicted_bytes);
             }
         }
         self.entries.put(key.clone(), image);
@@ -257,6 +261,56 @@ pub fn get_avatar(mid: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
     get_or_load(ImageKey::Avatar(mid.to_string()), cx)
 }
 
+/// Convenience helper for fetching a cached message media thumbnail by message ID.
+#[allow(dead_code)]
+pub fn get_media_thumb(msg_id: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
+    if msg_id.is_empty() {
+        return None;
+    }
+    get_or_load(ImageKey::MediaThumb(msg_id.to_string()), cx)
+}
+
+/// Convenience helper for fetching a cached sticker image by sticker ID.
+pub fn get_sticker(sticker_id: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
+    if sticker_id.is_empty() {
+        return None;
+    }
+    get_or_load(ImageKey::Sticker(sticker_id.to_string()), cx)
+}
+
+/// Convenience helper for fetching a local image file (plain demo SVG or vault-encrypted).
+pub fn get_local_file(path: &Path, cx: &mut App) -> Option<Arc<RenderImage>> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    get_or_load(ImageKey::LocalFile(path.to_path_buf()), cx)
+}
+
+/// Convenience helper for fetching a remote `http(s)` image (e.g. Flex cards, OG thumbnails).
+pub fn get_remote_url(url: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    get_or_load(ImageKey::RemoteUrl(url.to_string()), cx)
+}
+
+/// Loads the best preview image for a message:
+/// - For non-video messages with a local `image_path` (demo SVG or cached file), loads that file.
+/// - Otherwise requests `MediaThumb` (or `MediaFull` when `full` is `true`).
+pub fn get_message_image(msg: &Message, full: bool, cx: &mut App) -> Option<Arc<RenderImage>> {
+    if msg.content_type != "VIDEO"
+        && let Some(path) = msg.image_path.as_deref()
+        && !path.is_empty()
+    {
+        return get_local_file(Path::new(path), cx);
+    }
+    if full {
+        get_or_load(ImageKey::MediaFull(msg.id.clone()), cx)
+    } else {
+        get_or_load(ImageKey::MediaThumb(msg.id.clone()), cx)
+    }
+}
+
 /// Returns the cached [`RenderImage`] for `key`, or schedules a deduplicated
 /// background load from `laab-core` and refreshes windows once decoded.
 pub fn get_or_load(key: ImageKey, cx: &mut App) -> Option<Arc<RenderImage>> {
@@ -264,21 +318,24 @@ pub fn get_or_load(key: ImageKey, cx: &mut App) -> Option<Arc<RenderImage>> {
         return None;
     }
 
-    let outcome: std::result::Result<
-        Option<(LaabService, TokioBridge, SvgRenderer, u64)>,
-        Arc<RenderImage>,
-    > = cx.update_global::<ImageCache, _>(|cache, _| {
+    enum LookupOutcome {
+        Hit(Arc<RenderImage>),
+        Start(Box<(LaabService, TokioBridge, SvgRenderer, u64)>),
+        Skip,
+    }
+
+    let outcome = cx.update_global::<ImageCache, _>(|cache, _| {
         if let Some(hit) = cache.get(&key) {
-            return Err(hit);
+            return LookupOutcome::Hit(hit);
         }
         if cache.in_flight.contains(&key) || cache.failed.contains(&key) {
-            return Ok(None);
+            return LookupOutcome::Skip;
         }
         let (Some(service), Some(bridge)) = (cache.service.clone(), cache.bridge.clone()) else {
-            return Ok(None);
+            return LookupOutcome::Skip;
         };
         cache.in_flight.insert(key.clone());
-        Ok(Some((
+        LookupOutcome::Start(Box::new((
             service,
             bridge,
             cache.svg_renderer.clone(),
@@ -286,11 +343,11 @@ pub fn get_or_load(key: ImageKey, cx: &mut App) -> Option<Arc<RenderImage>> {
         )))
     });
 
-    let pending = match outcome {
-        Err(hit) => return Some(hit),
-        Ok(pending) => pending,
+    let (service, bridge, svg_renderer, generation) = match outcome {
+        LookupOutcome::Hit(hit) => return Some(hit),
+        LookupOutcome::Skip => return None,
+        LookupOutcome::Start(ctx) => *ctx,
     };
-    let (service, bridge, svg_renderer, generation) = pending?;
     let load_key = key.clone();
     let task = bridge.spawn(async move {
         let bytes = fetch_bytes(&service, &load_key).await?;
@@ -304,7 +361,7 @@ pub fn get_or_load(key: ImageKey, cx: &mut App) -> Option<Arc<RenderImage>> {
             Ok(inner) => inner,
             Err(err) => Err(anyhow!("image fetch task failed: {err}")),
         };
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             if cx.has_global::<ImageCache>() {
                 let updated = cx.update_global::<ImageCache, _>(|cache, _| {
                     cache.finish_load(key, generation, result)
@@ -326,6 +383,26 @@ async fn fetch_bytes(service: &LaabService, key: &ImageKey) -> Result<Vec<u8>> {
         ImageKey::MediaThumb(msg_id) => service.load_media_bytes(msg_id, true).await,
         ImageKey::MediaFull(msg_id) => service.load_media_bytes(msg_id, false).await,
         ImageKey::Sticker(sticker_id) => service.load_sticker_bytes(sticker_id).await,
+        ImageKey::LocalFile(path) => {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || laab_core::media::read_cached_bytes(&path))
+                .await
+                .map_err(|e| anyhow!("local read join failed: {e}"))?
+        }
+        ImageKey::RemoteUrl(url) => {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()?;
+            let res = client.get(url).send().await?;
+            if !res.status().is_success() {
+                return Err(anyhow!("{} {url}", res.status()));
+            }
+            let bytes = res.bytes().await?.to_vec();
+            if bytes.is_empty() {
+                return Err(anyhow!("empty image response"));
+            }
+            Ok(bytes)
+        }
     }
 }
 

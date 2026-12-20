@@ -5,20 +5,24 @@
 //! read marks / group members updated via `CoreEvent`.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, FollowMode, InteractiveElement, IntoElement, ListAlignment, ListState,
-    ParentElement, StatefulInteractiveElement, Styled, div, list, px,
+    AnyElement, ClipboardItem, Context, FollowMode, InteractiveElement, IntoElement, ListAlignment,
+    ListState, ParentElement, StatefulInteractiveElement, Styled, div, list, px,
 };
 use laab_core::model::{Chat, ChatMember, Message};
 use laab_core::service::LaabService;
 
+use crate::components::audio_player::{self, AudioToggleCallback};
+use crate::components::flex_card::FlexActionCallback;
 use crate::components::rich_text::{MentionCallback, TextSpanAction};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 use crate::views::message_row::{
-    RowCallbacks, RowRenderContext, StringCallback, TimelineRow, build_rows, render_timeline_row,
+    FileOpenCallback, RowCallbacks, RowRenderContext, StringCallback, TimelineRow, build_rows,
+    open_local_path, render_timeline_row, reveal_in_explorer,
 };
 
 /// Initial message limit loaded per chat.
@@ -453,9 +457,10 @@ impl TimelineView {
                     on_notice_mention(format!("กล่าวถึง {label}"), window, cx);
                 }
             });
+        let weak_readers = weak.clone();
         let on_toggle_readers: StringCallback =
             Rc::new(move |msg_id, _window, cx| {
-                let _ = weak.update(cx, |this, cx| {
+                let _ = weak_readers.update(cx, |this, cx| {
                     if this.open_readers_msg_id.as_deref() == Some(msg_id.as_str()) {
                         this.open_readers_msg_id = None;
                     } else {
@@ -465,11 +470,181 @@ impl TimelineView {
                 });
             });
 
+        let on_notice_viewer = self.on_notice.clone();
+        let on_open_viewer: StringCallback = Rc::new(move |msg_id, window, cx| {
+            on_notice_viewer(
+                format!("กำลังดูรูป {msg_id} (หน้าต่างดูรูปเต็มจอจะมาใน Phase 13)"),
+                window,
+                cx,
+            );
+        });
+
+        let file_service = self.service.clone();
+        let file_bridge = self.bridge.clone();
+        let file_notice = self.on_notice.clone();
+        let on_open_file: FileOpenCallback =
+            Rc::new(move |msg, reveal, window, cx| {
+                let local_existing = msg
+                    .file_path
+                    .as_deref()
+                    .filter(|p| Path::new(p).exists())
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        if msg.content_type == "VIDEO" {
+                            msg.image_path
+                                .as_deref()
+                                .filter(|p| Path::new(p).exists())
+                                .map(std::path::PathBuf::from)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(path) = local_existing {
+                    let res = if reveal {
+                        reveal_in_explorer(&path)
+                    } else {
+                        open_local_path(&path)
+                    };
+                    if let Err(err) = res {
+                        file_notice(format!("เปิดไฟล์ไม่สำเร็จ: {err}"), window, cx);
+                    }
+                    return;
+                }
+                if file_service.state.demo {
+                    file_notice("ไฟล์นี้เป็นข้อมูลจำลองในโหมด Demo".into(), window, cx);
+                    return;
+                }
+                let state = file_service.state.clone();
+                let bridge = file_bridge.clone();
+                let notify = file_notice.clone();
+                let chat_id = msg.chat_id.clone();
+                let msg_id = msg.id.clone();
+                let file_name = msg.file_name.clone();
+                notify("กำลังดาวน์โหลดไฟล์…".into(), window, cx);
+                let task = bridge.spawn(async move {
+                    laab_core::media::download_file(&state, &chat_id, &msg_id, file_name).await
+                });
+                cx.spawn(async move |cx| {
+                    let res = task.await;
+                    cx.update(|cx| {
+                        let msg_text = match res {
+                            Ok(Ok(path)) => {
+                                let open_res = if reveal {
+                                    reveal_in_explorer(&path)
+                                } else {
+                                    open_local_path(&path)
+                                };
+                                cx.refresh_windows();
+                                match open_res {
+                                    Ok(()) => return,
+                                    Err(err) => format!("เปิดไฟล์ไม่สำเร็จ: {err}"),
+                                }
+                            }
+                            Ok(Err(err)) => format!("ดาวน์โหลดไม่สำเร็จ: {err}"),
+                            Err(err) => format!("ดาวน์โหลดล้มเหลว: {err}"),
+                        };
+                        tracing::warn!("{msg_text}");
+                        let _ = notify;
+                    });
+                })
+                .detach();
+            });
+
+        let audio_service = self.service.clone();
+        let audio_bridge = self.bridge.clone();
+        let on_audio_toggle: AudioToggleCallback =
+            Rc::new(move |msg_id, dur, _window, cx| {
+                audio_player::toggle(msg_id, dur, audio_service.clone(), audio_bridge.clone(), cx);
+            });
+
+        let flex_notice = self.on_notice.clone();
+        let flex_service = self.service.clone();
+        let flex_bridge = self.bridge.clone();
+        let flex_chat_id = self.active_chat_id().map(str::to_string);
+        let on_flex_action: FlexActionCallback = Rc::new(move |action, window, cx| {
+            match action.kind.as_str() {
+                "uri" => {
+                    if let Some(uri) = &action.uri {
+                        cx.open_url(uri);
+                    }
+                }
+                "clipboard" => {
+                    if let Some(text) = &action.clipboard_text {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        flex_notice("คัดลอกแล้ว".into(), window, cx);
+                    }
+                }
+                "message" => {
+                    let text = action
+                        .text
+                        .clone()
+                        .or_else(|| action.display_text.clone())
+                        .unwrap_or_default();
+                    if let Some(cid) = flex_chat_id.clone()
+                        && !text.is_empty()
+                    {
+                        let s = flex_service.clone();
+                        let send_text = text.clone();
+                        flex_bridge.spawn(async move {
+                            let _ = s.send_text(&cid, &send_text, vec![], None, None, false).await;
+                        });
+                        flex_notice(format!("ส่งข้อความ: {text}"), window, cx);
+                    }
+                }
+                "postback" => {
+                    let label = action
+                        .display_text
+                        .as_deref()
+                        .or(action.label.as_deref())
+                        .unwrap_or("postback");
+                    flex_notice(format!("ดำเนินการ: {label}"), window, cx);
+                }
+                other => {
+                    flex_notice(format!("ยังไม่รองรับปุ่ม Flex แบบ {other}"), window, cx);
+                }
+            }
+        });
+
+        let weak_focus = weak.clone();
+        let on_focus_notice = self.on_notice.clone();
+        let on_focus_message: StringCallback = Rc::new(move |msg_id, window, cx| {
+            let mut found = false;
+            let _ = weak_focus.update(cx, |this, cx| {
+                if let Some(ix) = this.rows.iter().position(|row| match row {
+                    TimelineRow::Message { message, .. } => message.id == msg_id,
+                    TimelineRow::PhotoGroup { photos, .. } => photos.iter().any(|p| p.id == msg_id),
+                    _ => false,
+                }) {
+                    this.list_state.scroll_to_reveal_item(ix);
+                    found = true;
+                    cx.notify();
+                }
+            });
+            if !found {
+                on_focus_notice("ไม่พบข้อความต้นฉบับในรายการที่โหลดแล้ว".into(), window, cx);
+            }
+        });
+
         let callbacks = Rc::new(RowCallbacks {
             on_copy,
             on_mention,
             on_toggle_readers,
+            on_open_viewer,
+            on_open_file,
+            on_audio_toggle,
+            on_flex_action,
+            on_focus_message,
         });
+
+        let msg_lookup: Rc<HashMap<String, Message>> = Rc::new(
+            self.messages
+                .iter()
+                .map(|m| (m.id.clone(), m.clone()))
+                .collect(),
+        );
+        let is_demo = self.service.state.demo;
+        let bridge_for_rows = self.bridge.clone();
+        let media_dir = self.service.state.paths.media();
 
         let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
             let Some(row) = rows.get(ix) else {
@@ -485,11 +660,16 @@ impl TimelineView {
                         .unwrap_or_else(|| "สมาชิก".into())
                 }
             };
+            let find_message = |id: &str| msg_lookup.get(id).cloned();
             let ctx = RowRenderContext {
                 theme,
                 is_group,
+                demo: is_demo,
+                bridge: Some(&bridge_for_rows),
+                media_dir: Some(&media_dir),
                 open_readers_msg_id: open_readers.as_deref(),
                 name_for: &name_for,
+                find_message: &find_message,
                 callbacks: &callbacks,
             };
             render_timeline_row(row, &ctx, cx)

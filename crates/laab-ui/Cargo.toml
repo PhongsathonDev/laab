@@ -13,7 +13,11 @@ gpui_platform = "=0.3.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 laab-core = { path = "../laab-core" }
 lru = "0.16"
+open = "5"
 qrcode = { version = "0.14", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
