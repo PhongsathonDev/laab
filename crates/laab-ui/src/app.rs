@@ -550,8 +550,10 @@ pub fn is_demo_mode(args: impl IntoIterator<Item = String>, env_val: Option<&str
     matches!(env_val, Some("1") | Some("true") | Some("TRUE"))
 }
 
-/// Sets up global GPUI app state if needed.
-pub fn init(_cx: &mut App) {}
+/// Sets up global GPUI app state and key bindings.
+pub fn init(cx: &mut App) {
+    crate::components::text_input::init(cx);
+}
 
 #[cfg(test)]
 mod tests {
