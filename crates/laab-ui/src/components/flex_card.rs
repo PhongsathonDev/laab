@@ -248,17 +248,30 @@ fn render_bubble(
         });
     }
 
-    for (section, default_pad) in [
+    let present: Vec<(&str, f32, &Value)> = [
         ("header", 20.0),
         ("hero", 0.0),
         ("body", 20.0),
         ("footer", 10.0),
-    ] {
-        let Some(child_node) = node.get(section) else {
-            continue;
-        };
+    ]
+    .into_iter()
+    .filter_map(|(section, default_pad)| {
+        node.get(section).map(|child| (section, default_pad, child))
+    })
+    .collect();
+    let last_idx = present.len().saturating_sub(1);
+
+    for (idx, (section, default_pad, child_node)) in present.into_iter().enumerate() {
+        let is_first = idx == 0;
+        let is_last = idx == last_idx;
         let sec_style = styles.and_then(|s| s.get(section));
-        let mut wrapper = div().w_full().flex().flex_col();
+        let mut wrapper = div().w_full().flex().flex_col().overflow_hidden();
+        if is_first {
+            wrapper = wrapper.rounded_t(px(16.0));
+        }
+        if is_last {
+            wrapper = wrapper.rounded_b(px(16.0));
+        }
         if let Some(bg) = sec_style
             .and_then(|s| s.get("backgroundColor"))
             .and_then(Value::as_str)
@@ -279,16 +292,29 @@ fn render_bubble(
             wrapper = wrapper.border_t_1().border_color(sep_color);
         }
         let sec_id = format!("{id_prefix}-{section}");
-        wrapper = wrapper.child(render_component(
-            &sec_id,
-            child_node,
-            false,
-            None,
-            Some(default_pad),
-            width,
-            on_action,
-            cx,
-        ));
+        let child_el = if child_node.get("type").and_then(Value::as_str) == Some("box") {
+            render_box_with_edges(
+                &sec_id,
+                child_node,
+                Some(default_pad),
+                width,
+                (is_first, is_last),
+                on_action,
+                cx,
+            )
+        } else {
+            render_component(
+                &sec_id,
+                child_node,
+                false,
+                None,
+                Some(default_pad),
+                width,
+                on_action,
+                cx,
+            )
+        };
+        wrapper = wrapper.child(child_el);
         card = card.child(wrapper);
     }
 
@@ -449,6 +475,26 @@ fn render_box(
     on_action: &FlexActionCallback,
     cx: &mut App,
 ) -> AnyElement {
+    render_box_with_edges(
+        id_prefix,
+        node,
+        default_pad,
+        available_width,
+        (false, false),
+        on_action,
+        cx,
+    )
+}
+
+fn render_box_with_edges(
+    id_prefix: &str,
+    node: &Value,
+    default_pad: Option<f32>,
+    available_width: f32,
+    (round_top, round_bottom): (bool, bool),
+    on_action: &FlexActionCallback,
+    cx: &mut App,
+) -> AnyElement {
     let layout = node.get("layout").and_then(Value::as_str).unwrap_or("vertical");
     let horizontal = layout != "vertical";
     let spacing = space_size(node.get("spacing"));
@@ -495,6 +541,13 @@ fn render_box(
 
     if let Some(r) = space_size(node.get("cornerRadius")) {
         box_el = box_el.rounded(px(r));
+    } else {
+        if round_top {
+            box_el = box_el.rounded_t(px(16.0));
+        }
+        if round_bottom {
+            box_el = box_el.rounded_b(px(16.0));
+        }
     }
 
     if let Some(w) = node.get("width").and_then(Value::as_str).and_then(parse_px) {

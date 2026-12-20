@@ -823,8 +823,9 @@ impl ViewerView {
         } else {
             0.0
         };
+        const TOOLBAR_H: f32 = 56.0;
         let stage_w = (vw - 24.0).max(200.0);
-        let stage_h = (vh - strip_h - 24.0).max(160.0);
+        let stage_h = (vh - strip_h - TOOLBAR_H - 24.0).max(160.0);
 
         if item.video {
             let stub = item.as_message();
@@ -1289,13 +1290,13 @@ impl Render for ViewerView {
             ));
 
         let top_bar = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h(px(64.0))
+            .flex_shrink_0()
+            .w_full()
+            .h(px(56.0))
             .px(px(16.0))
-            .bg(hsla(0.0, 0.0, 0.0, 0.45))
+            .bg(rgb(0x161616))
+            .border_b_1()
+            .border_color(hsla(0.0, 0.0, 1.0, 0.08))
             .flex()
             .flex_row()
             .items_center()
@@ -1310,8 +1311,7 @@ impl Render for ViewerView {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .child(main_area)
-            .child(top_bar);
+            .child(main_area);
 
         if can_prev {
             viewport_box = viewport_box.child(
@@ -1361,7 +1361,7 @@ impl Render for ViewerView {
             viewport_box = viewport_box.child(
                 div()
                     .absolute()
-                    .top(px(76.0))
+                    .top(px(12.0))
                     .left(px(0.0))
                     .right(px(0.0))
                     .flex()
@@ -1392,6 +1392,7 @@ impl Render for ViewerView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
+            .child(top_bar)
             .child(viewport_box);
 
         if self.items.len() > 1 {

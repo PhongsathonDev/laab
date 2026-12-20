@@ -170,8 +170,9 @@ pub fn render_announcements_bar(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.0))
-                                .text_color(theme.secondary)
+                                .text_size(px(14.0))
+                                .text_color(theme.menu_text)
+                                .opacity(0.8)
                                 .child("▾"),
                         ),
                 )
@@ -306,8 +307,11 @@ pub fn render_announcements_bar(
                 .flex()
                 .items_center()
                 .justify_center()
+                .text_size(px(14.0))
+                .text_color(theme.menu_text)
+                .opacity(0.8)
                 .font_weight(FontWeight::BOLD)
-                .hover(|s| s.bg(theme.menu_hover).text_color(theme.menu_text))
+                .hover(|s| s.bg(theme.menu_hover).opacity(1.0))
                 .on_click(move |_, window, cx| {
                     on_collapse_chev(false, window, cx);
                 })
