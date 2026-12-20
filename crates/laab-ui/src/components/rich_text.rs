@@ -6,10 +6,11 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, ElementId, HighlightStyle, InteractiveText, IntoElement, StyledText,
-    UnderlineStyle, rgb,
+    UnderlineStyle, hsla, rgb,
 };
 use laab_core::model::MentionSpan;
 
+use crate::components::in_chat_search::highlight_ranges;
 use crate::theme::Theme;
 
 /// A contiguous segment of message text after linkification.
@@ -230,11 +231,65 @@ pub fn build_rich_text_layout(text: &str, mentions: &[MentionSpan]) -> RichTextL
 /// Callback invoked when a clickable `@mention` span is pressed.
 pub type MentionCallback = Rc<dyn Fn(TextSpanAction, &mut gpui::Window, &mut gpui::App)>;
 
+/// Merges base rich-text highlight spans (links, mentions) with search-match
+/// background spans into a strictly sorted, non-overlapping list required by
+/// `StyledText::with_highlights`.
+pub fn merge_search_highlights(
+    base: Vec<(Range<usize>, HighlightStyle)>,
+    matches: &[Range<usize>],
+    match_style: HighlightStyle,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if matches.is_empty() {
+        return base;
+    }
+
+    let mut cuts: Vec<usize> = Vec::with_capacity((base.len() + matches.len()) * 2);
+    for (r, _) in &base {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    for r in matches {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut out = Vec::new();
+    for pair in cuts.windows(2) {
+        let s = pair[0];
+        let e = pair[1];
+        if s >= e {
+            continue;
+        }
+        let in_match = matches.iter().any(|r| r.start <= s && e <= r.end);
+        let base_style = base
+            .iter()
+            .find(|(r, _)| r.start <= s && e <= r.end)
+            .map(|(_, st)| *st);
+        let combined = match (base_style, in_match) {
+            (Some(mut st), true) => {
+                st.background_color = match_style.background_color;
+                st.color = match_style.color.or(st.color);
+                Some(st)
+            }
+            (Some(st), false) => Some(st),
+            (None, true) => Some(match_style),
+            (None, false) => None,
+        };
+        if let Some(style) = combined {
+            out.push((s..e, style));
+        }
+    }
+    out
+}
+
 /// Renders message text with clickable URLs and styled `@mention` spans.
 ///
 /// Clicking a URL opens it via the OS default handler (`ShellExecuteW` on
 /// Windows through GPUI's `cx.open_url`). Clicking a mention invokes
 /// `on_mention` when supplied.
+#[allow(dead_code)]
 pub fn render_rich_text(
     id: impl Into<ElementId>,
     text: &str,
@@ -243,11 +298,26 @@ pub fn render_rich_text(
     theme: Theme,
     on_mention: Option<MentionCallback>,
 ) -> AnyElement {
+    render_rich_text_with_search(id, text, mentions, mine, None, false, theme, on_mention)
+}
+
+/// Renders rich text and highlights any case-insensitive matches of `search_query`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_rich_text_with_search(
+    id: impl Into<ElementId>,
+    text: &str,
+    mentions: &[MentionSpan],
+    mine: bool,
+    search_query: Option<&str>,
+    is_active_match: bool,
+    theme: Theme,
+    on_mention: Option<MentionCallback>,
+) -> AnyElement {
     let layout = build_rich_text_layout(text, mentions);
     let link_color = if mine { rgb(0x0b4f8a).into() } else { theme.mention };
     let mention_color = if mine { rgb(0x0b3d91).into() } else { theme.mention };
 
-    let highlight_styles: Vec<(Range<usize>, HighlightStyle)> = layout
+    let base_styles: Vec<(Range<usize>, HighlightStyle)> = layout
         .highlights
         .into_iter()
         .map(|(range, kind)| {
@@ -269,6 +339,24 @@ pub fn render_rich_text(
             (range, style)
         })
         .collect();
+
+    let match_ranges = search_query
+        .map(|q| highlight_ranges(text, q))
+        .unwrap_or_default();
+    let match_style = HighlightStyle {
+        background_color: Some(if is_active_match {
+            hsla(0.11, 0.96, 0.52, 0.65)
+        } else {
+            hsla(0.13, 0.95, 0.55, 0.38)
+        }),
+        color: if is_active_match {
+            Some(rgb(0x111111).into())
+        } else {
+            None
+        },
+        ..Default::default()
+    };
+    let highlight_styles = merge_search_highlights(base_styles, &match_ranges, match_style);
 
     let styled = if highlight_styles.is_empty() {
         StyledText::new(text.to_string())
@@ -352,5 +440,31 @@ mod tests {
         );
         // Ensure strictly non-overlapping and sorted.
         assert!(layout.highlights[0].0.end <= layout.highlights[1].0.start);
+    }
+
+    #[test]
+    fn merge_search_highlights_splits_overlapping_spans_cleanly() {
+        let base = vec![(
+            0..10,
+            HighlightStyle {
+                color: Some(rgb(0x1f5fd1).into()),
+                ..Default::default()
+            },
+        )];
+        let matches = vec![4..7, 12..15];
+        let match_style = HighlightStyle {
+            background_color: Some(hsla(0.13, 0.95, 0.55, 0.38)),
+            ..Default::default()
+        };
+        let merged = merge_search_highlights(base, &matches, match_style);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].0, 0..4);
+        assert_eq!(merged[1].0, 4..7);
+        assert!(merged[1].1.color.is_some() && merged[1].1.background_color.is_some());
+        assert_eq!(merged[2].0, 7..10);
+        assert_eq!(merged[3].0, 12..15);
+        for w in merged.windows(2) {
+            assert!(w[0].0.end <= w[1].0.start);
+        }
     }
 }

@@ -19,7 +19,7 @@ use crate::components::avatar::{AvatarProps, render_avatar};
 use crate::components::flex_card::{FlexActionCallback, parse_flex, render_flex_card};
 use crate::components::link_card::{self, preview_url, render_link_card};
 use crate::components::reactions::render_reaction_badge;
-use crate::components::rich_text::{MentionCallback, render_rich_text};
+use crate::components::rich_text::{MentionCallback, render_rich_text_with_search};
 use crate::image_cache;
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
@@ -617,6 +617,7 @@ pub struct RowRenderContext<'a> {
     pub open_readers_msg_id: Option<&'a str>,
     pub open_reactions_msg_id: Option<&'a str>,
     pub focused_msg_id: Option<&'a str>,
+    pub search_query: Option<&'a str>,
     pub name_for: &'a dyn Fn(&str) -> String,
     pub find_message: &'a dyn Fn(&str) -> Option<Message>,
     pub callbacks: &'a RowCallbacks,
@@ -883,16 +884,20 @@ fn render_bubble_content(
                 m.text.clone()
             };
             let rt_id = format!("rt-{}", m.id);
+            let is_active_match = ctx.focused_msg_id == Some(m.id.as_str())
+                && ctx.search_query.is_some_and(|q| !q.is_empty());
             col = col.child(
                 div()
                     .text_size(px(13.5))
                     .line_height(px(19.0))
                     .text_color(text_color)
-                    .child(render_rich_text(
+                    .child(render_rich_text_with_search(
                         rt_id,
                         &body,
                         &m.mentions,
                         m.mine,
+                        ctx.search_query,
+                        is_active_match,
                         theme,
                         Some(ctx.callbacks.on_mention.clone()),
                     )),

@@ -54,6 +54,7 @@ pub enum TimelineEvent {
     Forward(Message),
     Notice(String),
     AnnouncementsChanged,
+    MessagesReloaded,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +84,7 @@ pub struct TimelineView {
     open_readers_msg_id: Option<String>,
     open_reactions_msg_id: Option<String>,
     focused_msg_id: Option<String>,
+    search_query: Option<String>,
     context_menu: Option<ContextMenuState>,
     reaction_picker: Option<ReactionPickerState>,
     away_from_bottom: bool,
@@ -141,6 +143,7 @@ impl TimelineView {
             open_readers_msg_id: None,
             open_reactions_msg_id: None,
             focused_msg_id: None,
+            search_query: None,
             context_menu: None,
             reaction_picker: None,
             away_from_bottom: false,
@@ -192,6 +195,7 @@ impl TimelineView {
         self.open_readers_msg_id = None;
         self.open_reactions_msg_id = None;
         self.focused_msg_id = None;
+        self.search_query = None;
         self.context_menu = None;
         self.reaction_picker = None;
         self.away_from_bottom = false;
@@ -230,6 +234,31 @@ impl TimelineView {
             .bookmarks(Some(chat_id))
             .map(|list| list.into_iter().map(|b| b.message_id).collect())
             .unwrap_or_default();
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// Updates the in-chat search highlight query and optionally focuses the active match.
+    pub fn set_search_highlight(
+        &mut self,
+        query: Option<String>,
+        active_msg_id: Option<String>,
+        scroll_to_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_query = query.filter(|q| !q.trim().is_empty());
+        if scroll_to_active {
+            if let Some(mid) = active_msg_id.as_deref() {
+                self.focus_message(mid, cx);
+                return;
+            }
+            self.focused_msg_id = None;
+        } else if active_msg_id.is_none() {
+            self.focused_msg_id = None;
+        }
+        cx.notify();
     }
 
     /// Scrolls to and highlights a specific message inside the active chat.
@@ -617,6 +646,7 @@ impl TimelineView {
         self.refresh_people();
         self.load_reads_local();
         self.load_messages_local(false);
+        cx.emit(TimelineEvent::MessagesReloaded);
         cx.notify();
     }
 
@@ -867,6 +897,7 @@ impl TimelineView {
         let open_readers = self.open_readers_msg_id.clone();
         let open_reactions = self.open_reactions_msg_id.clone();
         let focused_msg_id = self.focused_msg_id.clone();
+        let search_query = self.search_query.clone();
         let bookmarked_ids = Rc::new(self.bookmarked_ids.clone());
         let name_map = Rc::new(self.build_name_resolver_map());
         let my_mid = self.my_mid.clone();
@@ -1117,6 +1148,7 @@ impl TimelineView {
                 open_readers_msg_id: open_readers.as_deref(),
                 open_reactions_msg_id: open_reactions.as_deref(),
                 focused_msg_id: focused_msg_id.as_deref(),
+                search_query: search_query.as_deref(),
                 name_for: &name_for,
                 find_message: &find_message,
                 callbacks: &callbacks,

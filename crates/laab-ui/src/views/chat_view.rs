@@ -21,6 +21,7 @@ use crate::components::avatar::{AvatarProps, render_avatar};
 use crate::components::context_menu::{
     ContextMenuItem, ContextMenuState, MenuAction, render_context_menu,
 };
+use crate::components::in_chat_search::{InChatSearchBar, InChatSearchEvent};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 use crate::views::bookmarks::{BookmarksBarCallbacks, render_bookmarks_bar};
@@ -45,6 +46,7 @@ pub struct ChatView {
     chat: Option<Chat>,
     my_mid: Option<String>,
     timeline: Entity<TimelineView>,
+    in_chat_search: Entity<InChatSearchBar>,
     composer: Entity<ComposerView>,
     sticker_panel: Entity<StickerPanelView>,
     announcements: Vec<Announcement>,
@@ -75,6 +77,7 @@ impl ChatView {
             let mid = my_mid.clone();
             cx.new(|cx| TimelineView::new(s, b, mid, my_name, on_notice, cx))
         };
+        let in_chat_search = cx.new(InChatSearchBar::new);
         let composer = {
             let s = service.clone();
             let b = bridge.clone();
@@ -105,6 +108,48 @@ impl ChatView {
                 }
                 TimelineEvent::AnnouncementsChanged => {
                     this.reload_announcements(cx);
+                }
+                TimelineEvent::MessagesReloaded => {
+                    let msgs = this.timeline.read(cx).messages().to_vec();
+                    this.in_chat_search.update(cx, |bar, cx| {
+                        bar.update_messages(&msgs, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+
+        cx.subscribe(&in_chat_search, |this, _, event: &InChatSearchEvent, cx| {
+            match event {
+                InChatSearchEvent::Changed {
+                    query,
+                    active_msg_id,
+                    focus,
+                } => {
+                    this.timeline.update(cx, |tl, cx| {
+                        tl.set_search_highlight(
+                            Some(query.clone()),
+                            active_msg_id.clone(),
+                            *focus,
+                            cx,
+                        );
+                    });
+                }
+                InChatSearchEvent::FocusMessage(msg_id) => {
+                    let query = this
+                        .in_chat_search
+                        .read(cx)
+                        .active_query()
+                        .map(str::to_string);
+                    this.timeline.update(cx, |tl, cx| {
+                        tl.set_search_highlight(query, Some(msg_id.clone()), true, cx);
+                    });
+                }
+                InChatSearchEvent::Close => {
+                    this.timeline.update(cx, |tl, cx| {
+                        tl.set_search_highlight(None, None, false, cx);
+                    });
+                    cx.notify();
                 }
             }
         })
@@ -140,6 +185,7 @@ impl ChatView {
             chat: None,
             my_mid,
             timeline,
+            in_chat_search,
             composer,
             sticker_panel,
             announcements: Vec::new(),
@@ -192,6 +238,9 @@ impl ChatView {
 
             self.timeline.update(cx, |tl, cx| {
                 tl.set_chat(chat, cx);
+            });
+            self.in_chat_search.update(cx, |bar, cx| {
+                bar.reset_for_chat(cx);
             });
             self.composer.update(cx, |c, cx| {
                 c.set_chat(next_id.clone(), is_group, disabled, None, cx);
@@ -261,6 +310,29 @@ impl ChatView {
                 "ไม่พบข้อความต้นฉบับในรายการที่โหลดแล้ว".into(),
             ));
         }
+    }
+
+    /// Opens the `Ctrl+F` in-chat search bar and focuses its input.
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat.is_none() {
+            cx.emit(ChatViewEvent::Notice("กรุณาเลือกแชทก่อนค้นหาข้อความ".into()));
+            return;
+        }
+        let msgs = self.timeline.read(cx).messages().to_vec();
+        self.in_chat_search.update(cx, |bar, cx| {
+            bar.open(&msgs, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Closes the in-chat search bar if it is currently open.
+    #[allow(dead_code)]
+    pub fn close_search(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.in_chat_search.read(cx).is_open();
+        if open {
+            self.in_chat_search.update(cx, |bar, cx| bar.close(cx));
+        }
+        open
     }
 
     fn load_bookmarks_local(&mut self, chat_id: &str) {
@@ -458,7 +530,7 @@ impl ChatView {
         &mut self,
         theme: Theme,
         on_toggle_theme: UnitCallback,
-        on_notice: StringCallback,
+        _on_notice: StringCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -541,7 +613,7 @@ impl ChatView {
                     .child(if muted { "🔇" } else { "🔔" }),
             )
             .child({
-                let notify = on_notice.clone();
+                let search_open = self.in_chat_search.read(cx).is_open();
                 div()
                     .id("chat-header-search")
                     .w(px(30.0))
@@ -552,11 +624,15 @@ impl ChatView {
                     .items_center()
                     .justify_center()
                     .text_size(px(14.0))
-                    .text_color(theme.secondary)
-                    .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
-                    .on_click(move |_, window, cx| {
-                        notify("ค้นหาในห้องแชท (Ctrl+F) จะถูกเพิ่มใน Phase 12".into(), window, cx);
+                    .text_color(if search_open {
+                        theme.line_green
+                    } else {
+                        theme.secondary
                     })
+                    .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_search(window, cx);
+                    }))
                     .child("🔍")
             })
             .child(
@@ -812,6 +888,12 @@ impl ChatView {
         }
         if let Some(bm) = bookmarks_el {
             pane = pane.child(bm);
+        }
+        if let Some(search_bar) = self
+            .in_chat_search
+            .update(cx, |bar, cx| bar.render_themed(theme, window, cx))
+        {
+            pane = pane.child(search_bar);
         }
 
         pane = pane.child(timeline_el);

@@ -231,8 +231,8 @@ pub fn render_rail(
         .justify_center()
         .text_color(theme.rail_icon)
         .hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.notify_status("ค้นหาด่วน (Ctrl+K) จะเปิดใช้งานใน Phase 12", cx);
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_search_palette(window, cx);
         }))
         .child(div().text_size(px(16.0)).line_height(px(16.0)).child("⌕"))
         .child(div().text_size(px(8.5)).text_color(theme.secondary).child("Ctrl+K"));

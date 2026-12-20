@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext, Context, Entity, FontFallbacks, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use laab_core::events::CoreEvent;
 use laab_core::model::{Chat, Session};
@@ -20,6 +20,7 @@ use crate::views::forward_sheet::{ForwardSheetEvent, ForwardSheetView};
 use crate::views::login::{LoginView, is_authenticated_state};
 use crate::views::message_row::{StringCallback, UnitCallback};
 use crate::views::rail::{RailPage, render_rail, render_rail_menu, unread_badge_count};
+use crate::views::search_palette::{SearchPaletteEvent, SearchPaletteView};
 
 /// Default chat list column width, matching `MainLayout.tsx`.
 pub const DEFAULT_LIST_WIDTH: f32 = 320.0;
@@ -49,6 +50,7 @@ pub struct LaabApp {
     bookmarks_view: Entity<BookmarksView>,
     chat_view: Entity<ChatView>,
     forward_sheet: Entity<ForwardSheetView>,
+    search_palette: Entity<SearchPaletteView>,
 }
 
 impl LaabApp {
@@ -118,6 +120,31 @@ impl LaabApp {
             ForwardSheetEvent::Close => cx.notify(),
             ForwardSheetEvent::Notice(msg) => app.notify_status(msg.clone(), cx),
         })
+        .detach();
+
+        let search_palette = {
+            let s = service.clone();
+            let b = bridge.clone();
+            cx.new(|cx| SearchPaletteView::new(s, b, cx))
+        };
+        cx.subscribe_in(
+            &search_palette,
+            window,
+            |app, _, event: &SearchPaletteEvent, window, cx| match event {
+                SearchPaletteEvent::Close => cx.notify(),
+                SearchPaletteEvent::OpenChat {
+                    chat_id,
+                    message_id,
+                } => {
+                    app.open_chat_by_id(
+                        chat_id,
+                        message_id.as_deref(),
+                        window.is_window_active(),
+                        cx,
+                    );
+                }
+            },
+        )
         .detach();
 
         let weak_for_bm_jump = weak.clone();
@@ -198,6 +225,7 @@ impl LaabApp {
             bookmarks_view,
             chat_view,
             forward_sheet,
+            search_palette,
         }
     }
 
@@ -376,6 +404,48 @@ impl LaabApp {
     pub fn notify_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.status_notice = Some(message.into());
         cx.notify();
+    }
+
+    /// Opens the global search palette (`Ctrl+K`).
+    pub fn open_search_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rail_menu_open = false;
+        self.search_palette.update(cx, |p, cx| p.open(window, cx));
+        cx.notify();
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !is_authenticated_state(&self.session.state) {
+            return;
+        }
+        let mods = &event.keystroke.modifiers;
+        let ctrl_or_cmd = (mods.control || mods.platform) && !mods.alt && !mods.shift;
+        if !ctrl_or_cmd {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "k" => {
+                window.prevent_default();
+                cx.stop_propagation();
+                self.rail_menu_open = false;
+                self.search_palette.update(cx, |p, cx| p.toggle(window, cx));
+                cx.notify();
+            }
+            "f" => {
+                window.prevent_default();
+                cx.stop_propagation();
+                self.search_palette.update(cx, |p, cx| p.close(cx));
+                self.chat_view.update(cx, |view, cx| {
+                    view.open_search(window, cx);
+                });
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     pub fn toggle_rail_menu(&mut self, cx: &mut Context<Self>) {
@@ -619,6 +689,13 @@ impl LaabApp {
             workspace = workspace.child(sheet);
         }
 
+        if let Some(palette) = self
+            .search_palette
+            .update(cx, |view, cx| view.render_themed(theme, window, cx))
+        {
+            workspace = workspace.child(palette);
+        }
+
         workspace
     }
 }
@@ -634,7 +711,10 @@ impl Render for LaabApp {
             .overflow_hidden()
             .bg(theme.chat)
             .text_color(theme.primary)
-            .font_family("Segoe UI");
+            .font_family("Segoe UI")
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_capture_key_down(ev, window, cx);
+            }));
         root.text_style().font_fallbacks = Some(fallbacks);
 
         if is_authenticated_state(&self.session.state) {
