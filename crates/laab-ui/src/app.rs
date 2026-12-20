@@ -17,8 +17,10 @@ use crate::views::bookmarks::BookmarksView;
 use crate::views::chat_list::ChatListView;
 use crate::views::chat_view::{ChatView, ChatViewEvent};
 use crate::views::forward_sheet::{ForwardSheetEvent, ForwardSheetView};
+use crate::views::group_sheet::{GroupSheetEvent, GroupSheetView};
 use crate::views::login::{LoginView, is_authenticated_state};
 use crate::views::message_row::{StringCallback, UnitCallback};
+use crate::views::profile_sheet::{ProfileSheetEvent, ProfileSheetView, ProfileTarget};
 use crate::views::rail::{RailPage, render_rail, render_rail_menu, unread_badge_count};
 use crate::views::search_palette::{SearchPaletteEvent, SearchPaletteView};
 
@@ -50,6 +52,8 @@ pub struct LaabApp {
     bookmarks_view: Entity<BookmarksView>,
     chat_view: Entity<ChatView>,
     forward_sheet: Entity<ForwardSheetView>,
+    profile_sheet: Entity<ProfileSheetView>,
+    group_sheet: Entity<GroupSheetView>,
     search_palette: Entity<SearchPaletteView>,
 }
 
@@ -108,6 +112,9 @@ impl LaabApp {
                 app.bookmarks_view.update(cx, |view, cx| view.reload(cx));
                 cx.notify();
             }
+            ChatViewEvent::OpenInfo(chat) => {
+                app.open_chat_info(chat.clone(), window, cx);
+            }
         })
         .detach();
 
@@ -120,6 +127,71 @@ impl LaabApp {
             ForwardSheetEvent::Close => cx.notify(),
             ForwardSheetEvent::Notice(msg) => app.notify_status(msg.clone(), cx),
         })
+        .detach();
+
+        let profile_sheet = {
+            let s = service.clone();
+            let b = bridge.clone();
+            cx.new(|cx| ProfileSheetView::new(s, b, cx))
+        };
+        cx.subscribe_in(
+            &profile_sheet,
+            window,
+            |app, _, event: &ProfileSheetEvent, window, cx| match event {
+                ProfileSheetEvent::Close => cx.notify(),
+                ProfileSheetEvent::Notice(msg) => app.notify_status(msg.clone(), cx),
+                ProfileSheetEvent::OpenChat(mid) => {
+                    app.open_chat_by_id(mid, None, window.is_window_active(), cx);
+                }
+                ProfileSheetEvent::ShareContact { mid, name } => {
+                    let msg = laab_core::model::Message {
+                        id: format!("contact-{mid}"),
+                        content_type: "CONTACT".into(),
+                        metadata: [
+                            ("mid".to_string(), mid.clone()),
+                            ("displayName".to_string(), name.clone()),
+                        ]
+                        .into_iter()
+                        .collect(),
+                        ..Default::default()
+                    };
+                    app.forward_sheet.update(cx, |sheet, cx| {
+                        sheet.open(mid.clone(), msg, window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        let group_sheet = {
+            let s = service.clone();
+            let b = bridge.clone();
+            cx.new(|cx| GroupSheetView::new(s, b, cx))
+        };
+        cx.subscribe_in(
+            &group_sheet,
+            window,
+            |app, _, event: &GroupSheetEvent, window, cx| match event {
+                GroupSheetEvent::Close => cx.notify(),
+                GroupSheetEvent::Notice(msg) => app.notify_status(msg.clone(), cx),
+                GroupSheetEvent::OpenChat(cid) => {
+                    app.open_chat_by_id(cid, None, window.is_window_active(), cx);
+                }
+                GroupSheetEvent::OpenProfile { mid, name, picture } => {
+                    let target = ProfileTarget {
+                        mid: mid.clone(),
+                        name: name.clone(),
+                        picture: picture.clone(),
+                        via: None,
+                    };
+                    app.profile_sheet.update(cx, |sheet, cx| {
+                        sheet.open(target, window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        )
         .detach();
 
         let search_palette = {
@@ -225,6 +297,8 @@ impl LaabApp {
             bookmarks_view,
             chat_view,
             forward_sheet,
+            profile_sheet,
+            group_sheet,
             search_palette,
         }
     }
@@ -234,6 +308,24 @@ impl LaabApp {
             .list_chats()
             .map(|list| list.chats.iter().map(unread_badge_count).sum())
             .unwrap_or(0)
+    }
+
+    pub fn open_chat_info(&mut self, chat: Chat, window: &mut Window, cx: &mut Context<Self>) {
+        let is_group = chat.kind == "group" || chat.id.starts_with('c') || chat.id.starts_with('r');
+        if is_group {
+            self.profile_sheet.update(cx, |p, cx| p.close(cx));
+            self.group_sheet.update(cx, |g, cx| g.open_members(chat, window, cx));
+        } else {
+            self.group_sheet.update(cx, |g, cx| g.close(cx));
+            let target = ProfileTarget {
+                mid: chat.id,
+                name: chat.name,
+                picture: chat.avatar,
+                via: None,
+            };
+            self.profile_sheet.update(cx, |p, cx| p.open(target, window, cx));
+        }
+        cx.notify();
     }
 
     pub fn open_chat_by_id(
@@ -352,7 +444,10 @@ impl LaabApp {
                     self.selected_chat = updated_selected.clone();
                     if let Some(chat) = updated_selected {
                         self.chat_view.update(cx, |view, cx| {
-                            view.update_chat_meta(chat, cx);
+                            view.update_chat_meta(chat.clone(), cx);
+                        });
+                        self.group_sheet.update(cx, |sheet, cx| {
+                            sheet.sync_chat_meta(&chat, cx);
                         });
                     }
                 }
@@ -684,6 +779,20 @@ impl LaabApp {
 
         if let Some(sheet) = self
             .forward_sheet
+            .update(cx, |view, cx| view.render_themed(theme, window, cx))
+        {
+            workspace = workspace.child(sheet);
+        }
+
+        if let Some(sheet) = self
+            .profile_sheet
+            .update(cx, |view, cx| view.render_themed(theme, window, cx))
+        {
+            workspace = workspace.child(sheet);
+        }
+
+        if let Some(sheet) = self
+            .group_sheet
             .update(cx, |view, cx| view.render_themed(theme, window, cx))
         {
             workspace = workspace.child(sheet);

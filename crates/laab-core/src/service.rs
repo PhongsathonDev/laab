@@ -397,6 +397,44 @@ impl LaabService {
         line::load_members(&self.state, chat_id, force).await
     }
 
+    /// Loads the rich menu of an official account, or `None` if it has none.
+    pub async fn rich_menu(&self, chat_id: &str) -> Result<Option<crate::richmenu::RichMenu>> {
+        if self.state.demo {
+            return Ok((chat_id == "b_parcel").then(crate::richmenu::demo));
+        }
+        let Some(l) = self.state.line().await else {
+            return Ok(None);
+        };
+        let buddy = l.client.base.buddy();
+        let detail = buddy
+            .get_buddy_detail_with_personal(
+                line_rs::tv!({ "buddyMid": chat_id.to_string(), "attributeSet": [0] }),
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .to_json();
+        let Some(menu_id) = detail["personalDetail"]["richMenuId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let bar = buddy
+            .call(
+                "getBuddyChatBarV2",
+                line_rs::tv!({
+                    "request": {
+                        "buddyMid": chat_id.to_string(),
+                        "chatBarRevision": 0,
+                        "richMenuId": menu_id,
+                    }
+                }),
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(crate::richmenu::from_chat_bar(&bar.to_json()))
+    }
+
     // -----------------------------------------------------------------------
     // Messages & Media
     // -----------------------------------------------------------------------

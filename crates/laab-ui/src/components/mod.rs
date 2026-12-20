@@ -8,5 +8,6 @@ pub mod flex_card;
 pub mod in_chat_search;
 pub mod link_card;
 pub mod reactions;
+pub mod rich_menu;
 pub mod rich_text;
 pub mod text_input;

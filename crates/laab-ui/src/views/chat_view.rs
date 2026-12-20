@@ -22,6 +22,7 @@ use crate::components::context_menu::{
     ContextMenuItem, ContextMenuState, MenuAction, render_context_menu,
 };
 use crate::components::in_chat_search::{InChatSearchBar, InChatSearchEvent};
+use crate::components::rich_menu::{RichMenuEvent, RichMenuView};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 use crate::views::bookmarks::{BookmarksBarCallbacks, render_bookmarks_bar};
@@ -36,6 +37,7 @@ pub enum ChatViewEvent {
     Notice(String),
     Forward(Message),
     OpenAllBookmarks,
+    OpenInfo(Chat),
 }
 
 /// Right-hand chat view holding the header, announcements/bookmarks bars,
@@ -49,6 +51,7 @@ pub struct ChatView {
     in_chat_search: Entity<InChatSearchBar>,
     composer: Entity<ComposerView>,
     sticker_panel: Entity<StickerPanelView>,
+    rich_menu: Entity<RichMenuView>,
     announcements: Vec<Announcement>,
     announcement_dismissed: Option<String>,
     announcements_open: bool,
@@ -56,7 +59,6 @@ pub struct ChatView {
     chat_bookmarks: Vec<Bookmark>,
     bookmarks_open: bool,
     sticker_open: bool,
-    info_open: bool,
 }
 
 impl EventEmitter<ChatViewEvent> for ChatView {}
@@ -88,6 +90,15 @@ impl ChatView {
             let b = bridge.clone();
             cx.new(|cx| StickerPanelView::new(s, b, cx))
         };
+        let rich_menu = {
+            let s = service.clone();
+            let b = bridge.clone();
+            cx.new(|cx| RichMenuView::new(s, b, cx))
+        };
+        cx.subscribe(&rich_menu, |_, _, event: &RichMenuEvent, cx| match event {
+            RichMenuEvent::Notice(msg) => cx.emit(ChatViewEvent::Notice(msg.clone())),
+        })
+        .detach();
 
         cx.subscribe_in(&timeline, window, |this, _, event: &TimelineEvent, window, cx| {
             match event {
@@ -188,6 +199,7 @@ impl ChatView {
             in_chat_search,
             composer,
             sticker_panel,
+            rich_menu,
             announcements: Vec::new(),
             announcement_dismissed: None,
             announcements_open: false,
@@ -195,7 +207,6 @@ impl ChatView {
             chat_bookmarks: Vec::new(),
             bookmarks_open: false,
             sticker_open: false,
-            info_open: false,
         }
     }
 
@@ -223,7 +234,6 @@ impl ChatView {
         self.chat = chat.clone();
 
         if prev_id != next_id {
-            self.info_open = false;
             self.sticker_open = false;
             self.announcements.clear();
             self.announcement_dismissed = None;
@@ -232,6 +242,7 @@ impl ChatView {
             self.chat_bookmarks.clear();
             self.bookmarks_open = false;
             let is_group = chat.as_ref().is_some_and(|c| c.kind == "group");
+            let is_bot = chat.as_ref().is_some_and(|c| c.kind == "bot");
             let session_state = self.service.session().state;
             let disabled = !matches!(session_state.as_str(), "ready" | "demo")
                 || chat.as_ref().is_some_and(|c| c.invited);
@@ -248,6 +259,9 @@ impl ChatView {
             });
             self.sticker_panel.update(cx, |sp, cx| {
                 sp.set_chat_id(next_id.clone(), cx);
+            });
+            self.rich_menu.update(cx, |rm, cx| {
+                rm.set_chat(next_id.clone(), is_bot, cx);
             });
 
             if let Some(chat_id) = next_id {
@@ -515,6 +529,9 @@ impl ChatView {
     fn toggle_stickers(&mut self, cx: &mut Context<Self>) {
         self.sticker_open = !self.sticker_open;
         let open = self.sticker_open;
+        if open {
+            self.rich_menu.update(cx, |rm, cx| rm.close(cx));
+        }
         self.composer.update(cx, |c, cx| {
             c.set_sticker_open(open, cx);
         });
@@ -558,41 +575,61 @@ impl ChatView {
             .gap(px(10.0))
             .border_b_1()
             .border_color(theme.separator)
-            .child(render_avatar(
-                AvatarProps::new(&chat.id, &title, 34.0)
-                    .verified(is_bot)
-                    .keep_memo(self.is_keep_memo(&chat))
-                    .badge_border(theme.chat),
-                theme,
-                cx,
-            ))
             .child(
                 div()
+                    .id("chat-header-info-trigger")
                     .flex_1()
                     .min_w_0()
+                    .py(px(4.0))
+                    .pr(px(6.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(10.0))
+                    .hover(|s| s.bg(theme.subtle_accent()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(chat) = this.chat.clone() {
+                            cx.emit(ChatViewEvent::OpenInfo(chat));
+                        }
+                    }))
+                    .child(render_avatar(
+                        AvatarProps::new(&chat.id, &title, 34.0)
+                            .verified(is_bot)
+                            .keep_memo(self.is_keep_memo(&chat))
+                            .badge_border(theme.chat),
+                        theme,
+                        cx,
+                    ))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.primary)
-                            .child(title.clone()),
-                    )
-                    .when_some(member_count, |el, count| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(14.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.secondary)
-                                .child(format!("({count})")),
-                        )
-                    }),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.primary)
+                                    .child(title.clone()),
+                            )
+                            .when_some(member_count, |el, count| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.secondary)
+                                        .child(format!("({count})")),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -646,15 +683,12 @@ impl ChatView {
                     .items_center()
                     .justify_center()
                     .text_size(px(14.0))
-                    .text_color(if self.info_open {
-                        theme.line_green
-                    } else {
-                        theme.secondary
-                    })
+                    .text_color(theme.secondary)
                     .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.info_open = !this.info_open;
-                        cx.notify();
+                        if let Some(chat) = this.chat.clone() {
+                            cx.emit(ChatViewEvent::OpenInfo(chat));
+                        }
                     }))
                     .child("ⓘ"),
             )
@@ -857,32 +891,6 @@ impl ChatView {
             }))
             .child(header);
 
-        if self.info_open {
-            let kind_label = match chat.kind.as_str() {
-                "group" => "แชทกลุ่ม",
-                "bot" => "บัญชีทางการ (OA)",
-                _ => "แชทส่วนตัว",
-            };
-            let members_text = member_count
-                .map(|n| format!(" • สมาชิก {n} คน"))
-                .unwrap_or_default();
-            pane = pane.child(
-                div()
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(theme.separator)
-                    .bg(theme.row_hover)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.0))
-                    .text_color(theme.secondary)
-                    .child(format!("{kind_label}{members_text} • ID: {}", chat.id))
-                    .child("หน้าต่างข้อมูลโปรไฟล์/กลุ่มเต็มรูปแบบจะมาใน Phase 13"),
-            );
-        }
-
         if let Some(ann) = announcements_el {
             pane = pane.child(ann);
         }
@@ -896,9 +904,32 @@ impl ChatView {
             pane = pane.child(search_bar);
         }
 
+        let rich_menu_popover = self
+            .rich_menu
+            .update(cx, |rm, cx| rm.render_popover(theme, window, cx));
+        let rich_menu_chip = self
+            .rich_menu
+            .update(cx, |rm, cx| rm.render_chip(theme, cx));
+
         pane = pane.child(timeline_el);
         if let Some(sp) = sticker_el {
             pane = pane.child(sp);
+        }
+        if let Some(pop) = rich_menu_popover {
+            pane = pane.child(pop);
+        }
+        if let Some(chip) = rich_menu_chip {
+            pane = pane.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .pt(px(4.0))
+                    .pb(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .child(chip),
+            );
         }
         pane = pane.child(composer_el);
         if let Some(menu) = &self.announcement_menu {

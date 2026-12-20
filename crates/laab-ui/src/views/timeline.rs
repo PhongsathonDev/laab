@@ -944,13 +944,57 @@ impl TimelineView {
                 });
             });
 
-        let on_notice_viewer = self.on_notice.clone();
+        let weak_viewer = weak.clone();
+        let viewer_service = self.service.clone();
+        let viewer_bridge = self.bridge.clone();
         let on_open_viewer: StringCallback = Rc::new(move |msg_id, window, cx| {
-            on_notice_viewer(
-                format!("กำลังดูรูป {msg_id} (หน้าต่างดูรูปเต็มจอจะมาใน Phase 13)"),
-                window,
-                cx,
-            );
+            let main_window = window.window_handle();
+            let weak_for_jump = weak_viewer.clone();
+            let payload_opt = weak_viewer
+                .read_with(cx, |this, _| {
+                    let chat_title = this
+                        .chat
+                        .as_ref()
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default();
+                    let (items, index) = crate::views::viewer::build_viewer_items(
+                        &this.messages,
+                        &chat_title,
+                        &msg_id,
+                        |sid| this.resolve_name(sid),
+                        &this.my_name,
+                    );
+                    if items.is_empty() {
+                        return None;
+                    }
+                    let on_jump: crate::views::viewer::JumpToMessageCallback =
+                        Rc::new(move |_chat_id, target_msg_id, cx| {
+                            let weak_tl = weak_for_jump.clone();
+                            let _ = main_window.update(cx, |_, win, cx| {
+                                let _ = weak_tl.update(cx, |tl, cx| {
+                                    tl.focus_message(&target_msg_id, cx);
+                                });
+                                win.activate_window();
+                            });
+                        });
+                    Some(crate::views::viewer::ViewerPayload {
+                        chat_title,
+                        items,
+                        index,
+                        on_jump: Some(on_jump),
+                    })
+                })
+                .ok()
+                .flatten();
+
+            if let Some(payload) = payload_opt {
+                crate::views::viewer::open_viewer_window(
+                    viewer_service.clone(),
+                    viewer_bridge.clone(),
+                    payload,
+                    cx,
+                );
+            }
         });
 
         let file_service = self.service.clone();
