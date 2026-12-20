@@ -514,19 +514,21 @@ impl SearchPaletteView {
                                     .gap(px(2.0))
                                     .child(
                                         div()
+                                            .overflow_hidden()
                                             .truncate()
                                             .text_size(px(14.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.primary)
-                                            .child(hit.title.clone()),
+                                            .child(hit.title.split_whitespace().collect::<Vec<_>>().join(" ")),
                                     )
                                     .when(!hit.detail.is_empty(), |el| {
                                         el.child(
                                             div()
+                                                .overflow_hidden()
                                                 .truncate()
                                                 .text_size(px(12.0))
                                                 .text_color(theme.secondary)
-                                                .child(hit.detail.clone()),
+                                                .child(hit.detail.split_whitespace().collect::<Vec<_>>().join(" ")),
                                         )
                                     }),
                             )

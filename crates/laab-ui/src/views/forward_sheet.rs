@@ -50,7 +50,7 @@ pub fn describe_forward_message(m: &Message) -> String {
             .get("ALT_TEXT")
             .cloned()
             .unwrap_or_else(|| "ข้อความ Flex".into()),
-        _ => m.text.clone(),
+        _ => m.text.split_whitespace().collect::<Vec<_>>().join(" "),
     }
 }
 
@@ -362,6 +362,7 @@ impl ForwardSheetView {
                     )
                     .child(
                         div()
+                            .overflow_hidden()
                             .truncate()
                             .text_size(px(12.0))
                             .text_color(theme.secondary)
@@ -507,5 +508,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(describe_forward_message(&img), "รูปภาพ");
+
+        let multiline = Message {
+            content_type: "NONE".into(),
+            text: "แถว 1\nแถว 2\r\nแถว 3".into(),
+            ..Default::default()
+        };
+        assert_eq!(describe_forward_message(&multiline), "แถว 1 แถว 2 แถว 3");
     }
 }

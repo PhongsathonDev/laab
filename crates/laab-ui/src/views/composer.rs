@@ -1510,7 +1510,7 @@ impl ComposerView {
             .clone()
             .unwrap_or_else(|| if reply.mine { "คุณ".into() } else { "ข้อความ".into() });
         let snippet = if !reply.text.is_empty() {
-            reply.text.clone()
+            reply.text.split_whitespace().collect::<Vec<_>>().join(" ")
         } else {
             match reply.content_type.as_str() {
                 "IMAGE" => "รูปภาพ".into(),
@@ -1558,6 +1558,7 @@ impl ComposerView {
                     )
                     .child(
                         div()
+                            .overflow_hidden()
                             .truncate()
                             .text_size(px(12.0))
                             .text_color(theme.secondary)

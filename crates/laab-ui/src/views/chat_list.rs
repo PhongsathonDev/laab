@@ -98,25 +98,27 @@ pub fn list_preview(preview: &str) -> String {
         .unwrap_or(preview);
 
     // Replace `\u{200c}sticon:product:id:ver\u{200c}` with `[emoji]`.
-    if !trimmed.contains("\u{200c}sticon:") {
-        return trimmed.to_string();
-    }
-    let mut out = String::with_capacity(trimmed.len());
-    let mut rest = trimmed;
-    while let Some(start) = rest.find("\u{200c}sticon:") {
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start + "\u{200c}sticon:".len()..];
-        if let Some(end) = after_start.find('\u{200c}') {
-            out.push_str("[emoji]");
-            rest = &after_start[end + '\u{200c}'.len_utf8()..];
-        } else {
-            out.push_str("[emoji]");
-            rest = "";
-            break;
+    let out = if !trimmed.contains("\u{200c}sticon:") {
+        trimmed.to_string()
+    } else {
+        let mut buf = String::with_capacity(trimmed.len());
+        let mut rest = trimmed;
+        while let Some(start) = rest.find("\u{200c}sticon:") {
+            buf.push_str(&rest[..start]);
+            let after_start = &rest[start + "\u{200c}sticon:".len()..];
+            if let Some(end) = after_start.find('\u{200c}') {
+                buf.push_str("[emoji]");
+                rest = &after_start[end + '\u{200c}'.len_utf8()..];
+            } else {
+                buf.push_str("[emoji]");
+                rest = "";
+                break;
+            }
         }
-    }
-    out.push_str(rest);
-    out
+        buf.push_str(rest);
+        buf
+    };
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Returns `true` when the chat has unread messages or a local unread mark.
@@ -1347,6 +1349,7 @@ impl ChatListView {
             .id(("folder-row", ix))
             .w_full()
             .h(px(ROW_HEIGHT))
+            .overflow_hidden()
             .px(px(12.0))
             .flex()
             .flex_row()
@@ -1588,6 +1591,7 @@ impl ChatListView {
             .id(("chat-row", ix))
             .w_full()
             .h(px(ROW_HEIGHT))
+            .overflow_hidden()
             .pl(px(if in_folder { 24.0 } else { 12.0 }))
             .pr(px(12.0))
             .flex()
@@ -2168,5 +2172,11 @@ mod tests {
         assert_eq!(avatar_initial("  alice"), "A");
         assert_eq!(avatar_initial("ทีม"), "ท");
         assert_eq!(avatar_initial(""), "?");
+    }
+
+    #[test]
+    fn list_preview_collapses_newlines_and_replaces_sticons() {
+        assert_eq!(list_preview("เขา: บรรทัด 1\nบรรทัด 2\r\nบรรทัด 3"), "บรรทัด 1 บรรทัด 2 บรรทัด 3");
+        assert_eq!(list_preview("คุณ: hi \u{200c}sticon:1:2:3\u{200c}\nbye"), "hi [emoji] bye");
     }
 }

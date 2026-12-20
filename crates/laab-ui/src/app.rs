@@ -1042,6 +1042,8 @@ impl LaabApp {
                     .absolute()
                     .bottom(px(18.0))
                     .right(px(20.0))
+                    .max_w(px(420.0))
+                    .overflow_hidden()
                     .px(px(14.0))
                     .py(px(8.0))
                     .rounded(px(10.0))

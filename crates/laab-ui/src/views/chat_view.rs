@@ -588,6 +588,7 @@ impl ChatView {
 
         let header = div()
             .h(px(56.0))
+            .overflow_hidden()
             .px(px(16.0))
             .flex_shrink_0()
             .flex()

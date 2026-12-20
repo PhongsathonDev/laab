@@ -73,6 +73,7 @@ pub fn render_bookmarks_bar(
         .id("bookmarks-bar")
         .flex_shrink_0()
         .w_full()
+        .overflow_hidden()
         .bg(theme.field)
         .text_color(theme.primary)
         .border_b_1()
@@ -80,6 +81,7 @@ pub fn render_bookmarks_bar(
 
     if !open {
         let on_open = callbacks.on_toggle_open.clone();
+        let preview_text = top.text.split_whitespace().collect::<Vec<_>>().join(" ");
         return Some(
             container
                 .child(
@@ -87,6 +89,7 @@ pub fn render_bookmarks_bar(
                         .id("bookmarks-bar-collapsed")
                         .h(px(42.0))
                         .w_full()
+                        .overflow_hidden()
                         .px(px(18.0))
                         .cursor_pointer()
                         .flex()
@@ -114,9 +117,10 @@ pub fn render_bookmarks_bar(
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .truncate()
                                 .text_size(px(13.0))
-                                .child(top.text.clone()),
+                                .child(preview_text),
                         )
                         .when(bookmarks.len() > 1, |el| {
                             el.child(
@@ -505,11 +509,12 @@ impl BookmarksView {
                                 )
                                 .child(
                                     div()
+                                        .overflow_hidden()
                                         .text_size(px(13.0))
                                         .line_height(px(18.0))
                                         .text_color(theme.primary)
                                         .truncate()
-                                        .child(b.text.clone()),
+                                        .child(b.text.split_whitespace().collect::<Vec<_>>().join(" ")),
                                 ),
                         )
                         .child(

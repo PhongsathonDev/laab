@@ -1433,7 +1433,7 @@ fn render_reply_quote(
             orig.metadata.get("displayName").map(String::as_str).unwrap_or("")
         ),
         _ if is_sealed_unreadable(&orig) => "Letter Sealing".into(),
-        _ => orig.text.clone(),
+        _ => orig.text.split_whitespace().collect::<Vec<_>>().join(" "),
     };
     let thumb = match orig.content_type.as_str() {
         "IMAGE" | "VIDEO" => image_cache::get_message_image(&orig, false, cx),
@@ -1481,6 +1481,7 @@ fn render_reply_quote(
                 )
                 .child(
                     div()
+                        .overflow_hidden()
                         .truncate()
                         .text_size(px(11.5))
                         .text_color(text_color)
