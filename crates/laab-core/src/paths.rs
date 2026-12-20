@@ -73,10 +73,24 @@ impl Paths {
     pub fn mcp_socket(&self) -> PathBuf {
         mcp_socket(&self.root)
     }
+
+    /// The Windows named pipe MCP clients reach the app through (see `mcp.rs`).
+    pub fn mcp_pipe(&self, demo: bool) -> String {
+        mcp_pipe_name(demo)
+    }
 }
 
 pub fn mcp_socket(root: &Path) -> PathBuf {
     root.join("mcp.sock")
+}
+
+/// Default Windows named pipe path for MCP transport.
+pub fn mcp_pipe_name(demo: bool) -> String {
+    if demo {
+        r"\\.\pipe\laab-mcp-demo".to_string()
+    } else {
+        r"\\.\pipe\laab-mcp".to_string()
+    }
 }
 
 pub fn private_dir(path: &Path) -> Result<()> {

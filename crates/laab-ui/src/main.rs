@@ -28,10 +28,14 @@ const MIN_WIDTH: f32 = 760.0;
 const MIN_HEIGHT: f32 = 480.0;
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("mcp") {
+        std::process::exit(laab_core::mcp_bridge::run(&args[2..]));
+    }
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
-    let args: Vec<String> = std::env::args().collect();
     let demo = is_demo_mode(
         args.iter().cloned(),
         std::env::var("LAAB_DEMO").ok().as_deref(),
@@ -63,6 +67,10 @@ fn main() -> Result<()> {
     if !demo {
         laab_core::crash::install(&service.state.paths.root);
     }
+    {
+        let _guard = bridge.handle().enter();
+        laab_core::mcp::start(&service.state);
+    }
 
     let (saved_window, close_to_tray) = {
         let store = service.state.store();
@@ -72,6 +80,7 @@ fn main() -> Result<()> {
         )
     };
 
+    let shutdown_state = service.state.clone();
     gpui_platform::application().run(move |cx| {
         app::init(cx);
         image_cache::init(service.clone(), bridge.clone(), cx);
@@ -133,5 +142,6 @@ fn main() -> Result<()> {
         .detach();
     });
 
+    laab_core::mcp::shutdown(&shutdown_state);
     Ok(())
 }
