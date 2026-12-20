@@ -75,19 +75,23 @@ function Find-MakeNsis {
 }
 
 function Ensure-PerlOnPath {
+    # Prefer Strawberry Perl over Git/MSYS2 perl so openssl-sys (VC-WIN64A) succeeds.
+    $strawberry = 'C:\Strawberry\perl\bin'
+    if (Test-Path -LiteralPath (Join-Path $strawberry 'perl.exe')) {
+        $current = Get-Command 'perl' -ErrorAction SilentlyContinue
+        if (-not $current -or -not $current.Source.StartsWith($strawberry, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $env:PATH = "$strawberry;$env:PATH"
+            Write-Host "    Prepended $strawberry to PATH for vendored OpenSSL"
+        }
+        return
+    }
     if (Get-Command 'perl' -ErrorAction SilentlyContinue) {
         return
     }
-    $candidates = @(
-        'C:\Strawberry\perl\bin',
-        "$env:ProgramFiles\Git\usr\bin"
-    )
-    foreach ($dir in $candidates) {
-        if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'perl.exe'))) {
-            $env:PATH = "$dir;$env:PATH"
-            Write-Host "    Added $dir to PATH for vendored OpenSSL"
-            return
-        }
+    $gitPerl = "$env:ProgramFiles\Git\usr\bin"
+    if ($gitPerl -and (Test-Path -LiteralPath (Join-Path $gitPerl 'perl.exe'))) {
+        $env:PATH = "$gitPerl;$env:PATH"
+        Write-Host "    Added $gitPerl to PATH for vendored OpenSSL"
     }
 }
 

@@ -404,7 +404,7 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreateIconIndirect,
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-        DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW, HICON, HWND_MESSAGE,
+        DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW, HICON,
         ICONINFO, IsIconic, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
         PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
         SMTO_NORMAL, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow,
@@ -487,7 +487,7 @@ mod imp {
 
     fn notify_existing_instance(demo: bool, deep_link: Option<&str>) {
         let class_wide = wide_null(ipc_class_name(demo));
-        let hwnd = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, PCWSTR(class_wide.as_ptr()), None) };
+        let hwnd = unsafe { FindWindowExW(None, None, PCWSTR(class_wide.as_ptr()), None) };
         let Ok(hwnd) = hwnd else {
             return;
         };
@@ -915,6 +915,9 @@ mod imp {
                         let _ = RegisterClassW(&wc);
                     }
 
+                    // Use a hidden top-level window (parent = None, no WS_VISIBLE) instead of
+                    // HWND_MESSAGE so Windows delivers broadcast messages like `TaskbarCreated`
+                    // when explorer.exe restarts.
                     let ipc_hwnd = unsafe {
                         CreateWindowExW(
                             WINDOW_EX_STYLE(0),
@@ -925,7 +928,7 @@ mod imp {
                             0,
                             0,
                             0,
-                            Some(HWND_MESSAGE),
+                            None,
                             None,
                             Some(hinstance),
                             None,

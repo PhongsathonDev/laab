@@ -10,7 +10,6 @@ aes-gcm = "0.10"
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
 getrandom = "0.2"
 hex = "0.4"
@@ -23,7 +22,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 symphonia = { version = "0.5", features = ["wav", "pcm", "mp3", "aac", "isomp4", "ogg", "flac", "vorbis", "alac", "adpcm"] }
-tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 tracing = "0.1"
@@ -33,3 +31,6 @@ url = "2.5.8"
 [target.'cfg(target_os = "windows")'.dependencies]
 tauri-winrt-notification = "0.7"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[dev-dependencies]
+tempfile = "3"
