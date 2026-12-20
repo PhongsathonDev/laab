@@ -465,6 +465,12 @@ impl LaabService {
     ) -> Result<Message> {
         if self.state.demo {
             let mut m = local_message(&self.state, chat_id, text, mentions);
+            if let Ok(existing) = self.state.store().messages(chat_id, 1)
+                && let Some(last) = existing.last()
+                && m.created_time <= last.created_time
+            {
+                m.created_time = last.created_time + 1.0;
+            }
             m.reply_to = reply_to;
             store_sent(&self.state, &m);
             return Ok(m);
