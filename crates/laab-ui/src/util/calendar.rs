@@ -380,7 +380,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 fn parse_by_day(s: &str) -> Option<(u32, i32)> {
     let trimmed = s.trim().to_ascii_uppercase();
-    if trimmed.len() < 2 {
+    if !trimmed.is_ascii() || trimmed.len() < 2 {
         return None;
     }
     let code = &trimmed[trimmed.len() - 2..];
@@ -887,5 +887,14 @@ mod tests {
         let input = f.to_input("Asia/Bangkok").unwrap();
         assert_eq!(input.title, "ประชุมทีม");
         assert!(input.end > input.start);
+    }
+
+    #[test]
+    fn parse_by_day_rejects_non_ascii_without_panic() {
+        assert_eq!(parse_by_day("TU"), Some((2, 0)));
+        assert_eq!(parse_by_day("-1FR"), Some((5, -1)));
+        assert_eq!(parse_by_day("ก"), None);
+        assert_eq!(parse_by_day("1ก"), None);
+        assert_eq!(parse_by_day("จ."), None);
     }
 }

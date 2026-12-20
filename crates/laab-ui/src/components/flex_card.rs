@@ -154,6 +154,9 @@ pub fn parse_px(s: &str) -> Option<f32> {
 /// Parses hex colors (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`) into [`Hsla`].
 pub fn parse_color(input: &str) -> Option<Hsla> {
     let hex = input.trim().strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -782,6 +785,9 @@ mod tests {
         assert!(parse_color("#fff").is_some());
         assert!(parse_color("#11223344").is_some());
         assert!(parse_color("red").is_none());
+        // Multi-byte UTF-8 input of byte length 3 or 4 must not panic on slicing.
+        assert!(parse_color("#ก").is_none());
+        assert!(parse_color("#กa").is_none());
     }
 
     #[test]

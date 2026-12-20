@@ -191,7 +191,9 @@ fn audio_worker(rx: mpsc::Receiver<AudioCommand>, snapshot: Arc<Mutex<AudioSnaps
                     .map(|d| d.as_millis() as u64)
                     .or(fallback_duration_ms);
 
-                let (_, handle) = output.as_ref().unwrap();
+                let Some((_, handle)) = output.as_ref() else {
+                    continue;
+                };
                 match Sink::try_new(handle) {
                     Ok(new_sink) => {
                         new_sink.append(decoder);
