@@ -5,13 +5,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Pixels, Point, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use laab_core::convert;
 use laab_core::now_ms;
 use laab_core::service::LaabService;
 
+use crate::components::icons::{IconName, icon};
 use crate::theme::Theme;
 
 /// Single pinned group/room announcement.
@@ -142,13 +143,7 @@ pub fn render_announcements_bar(
                             cx.stop_propagation();
                             on_ctx(ev.position, top_ctx.clone(), window, cx);
                         })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(15.0))
-                                .text_color(theme.pin)
-                                .child("📢"),
-                        )
+                        .child(icon(IconName::Megaphone, 15.0, theme.pin))
                         .child(
                             div()
                                 .flex_1()
@@ -170,10 +165,10 @@ pub fn render_announcements_bar(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(14.0))
-                                .text_color(theme.menu_text)
+                                .flex()
+                                .items_center()
                                 .opacity(0.8)
-                                .child("▾"),
+                                .child(icon(IconName::ChevronDown, 14.0, theme.menu_text)),
                         ),
                 )
                 .into_any_element(),
@@ -218,10 +213,8 @@ pub fn render_announcements_bar(
             .child(
                 div()
                     .flex_shrink_0()
-                    .pt(px(1.0))
-                    .text_size(px(15.0))
-                    .text_color(theme.pin)
-                    .child("📢"),
+                    .pt(px(2.0))
+                    .child(icon(IconName::Megaphone, 15.0, theme.pin)),
             );
 
         let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(3.0)).child(
@@ -307,15 +300,12 @@ pub fn render_announcements_bar(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(14.0))
-                .text_color(theme.menu_text)
                 .opacity(0.8)
-                .font_weight(FontWeight::BOLD)
                 .hover(|s| s.bg(theme.menu_hover).opacity(1.0))
                 .on_click(move |_, window, cx| {
                     on_collapse_chev(false, window, cx);
                 })
-                .child("▴"),
+                .child(icon(IconName::ChevronUp, 14.0, theme.menu_text)),
         );
 
     Some(container.child(list_el).child(footer).into_any_element())

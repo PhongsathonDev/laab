@@ -14,6 +14,7 @@ use laab_core::model::Message;
 use laab_core::service::LaabService;
 use laab_core::store::Bookmark;
 
+use crate::components::icons::{IconName, icon};
 use crate::theme::Theme;
 use crate::util::time::list_label;
 
@@ -110,7 +111,7 @@ pub fn render_bookmarks_bar(
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.bookmark)
-                                .child("★")
+                                .child(icon(IconName::BookmarkFilled, 12.0, theme.bookmark))
                                 .child("บุ๊กมาร์ก"),
                         )
                         .child(
@@ -134,9 +135,9 @@ pub fn render_bookmarks_bar(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.0))
-                                .text_color(theme.secondary)
-                                .child("▾"),
+                                .flex()
+                                .items_center()
+                                .child(icon(IconName::ChevronDown, 12.0, theme.secondary)),
                         ),
                 )
                 .into_any_element(),
@@ -174,10 +175,8 @@ pub fn render_bookmarks_bar(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .pt(px(1.0))
-                        .text_size(px(13.5))
-                        .text_color(theme.bookmark)
-                        .child("★"),
+                        .pt(px(2.0))
+                        .child(icon(IconName::BookmarkFilled, 13.0, theme.bookmark)),
                 )
                 .child(
                     div()
@@ -237,7 +236,7 @@ pub fn render_bookmarks_bar(
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.bookmark)
-                    .child("★")
+                    .child(icon(IconName::BookmarkFilled, 12.0, theme.bookmark))
                     .child("บุ๊กมาร์ก · ส่วนตัว"),
             )
             .child(list_el)
@@ -283,11 +282,11 @@ pub fn render_bookmarks_bar(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(theme.row_hover).text_color(theme.primary))
+                            .hover(|s| s.bg(theme.row_hover))
                             .on_click(move |_, window, cx| {
                                 on_collapse_chev(false, window, cx);
                             })
-                            .child("▴"),
+                            .child(icon(IconName::ChevronUp, 12.0, theme.secondary)),
                     ),
             )
             .into_any_element(),
@@ -378,12 +377,7 @@ impl BookmarksView {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .text_color(theme.bookmark)
-                            .child("★"),
-                    )
+                    .child(icon(IconName::BookmarkFilled, 15.0, theme.bookmark))
                     .child(
                         div()
                             .text_size(px(15.0))
@@ -479,10 +473,8 @@ impl BookmarksView {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .pt(px(2.0))
-                                .text_size(px(13.0))
-                                .text_color(theme.bookmark)
-                                .child("★"),
+                                .pt(px(3.0))
+                                .child(icon(IconName::BookmarkFilled, 13.0, theme.bookmark)),
                         )
                         .child(
                             div()

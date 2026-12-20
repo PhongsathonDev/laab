@@ -86,7 +86,9 @@ fn main() -> Result<()> {
     };
 
     let shutdown_state = service.state.clone();
-    gpui_platform::application().run(move |cx| {
+    gpui_platform::application()
+        .with_assets(components::icons::EmbeddedAssets)
+        .run(move |cx| {
         app::init(cx);
         image_cache::init(service.clone(), bridge.clone(), cx);
         liff_window::init(service.clone(), bridge.clone(), cx);

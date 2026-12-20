@@ -22,6 +22,7 @@ use laab_core::model::{ChatMember, MentionSpan, Message};
 use laab_core::service::LaabService;
 
 use crate::components::avatar::{AvatarProps, render_avatar};
+use crate::components::icons::{IconName, icon};
 use crate::components::text_input::{self, TextInput, TextInputEvent};
 use crate::image_cache;
 use crate::runtime::TokioBridge;
@@ -1324,14 +1325,12 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(17.0))
-                    .text_color(theme.secondary)
                     .when(disabled, |el| el.opacity(0.4))
-                    .hover(|s| s.bg(theme.row_hover).text_color(theme.primary))
+                    .hover(|s| s.bg(theme.row_hover))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_file_dialog(cx);
                     }))
-                    .child("📎"),
+                    .child(icon(IconName::Paperclip, 18.0, theme.secondary)),
             )
             .child(div().flex_1())
             .when(has_sendable, |el| {
@@ -1359,18 +1358,20 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(18.0))
-                    .text_color(if sticker_open {
-                        theme.line_green
-                    } else {
-                        theme.secondary
-                    })
-                    .hover(|s| s.bg(theme.row_hover).text_color(theme.primary))
+                    .hover(|s| s.bg(theme.row_hover))
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                         cx.emit(ComposerEvent::ToggleStickers);
                     }))
-                    .child("☺"),
+                    .child(icon(
+                        IconName::Smile,
+                        19.0,
+                        if sticker_open {
+                            theme.line_green
+                        } else {
+                            theme.secondary
+                        },
+                    )),
             )
             .when(has_sendable, |el| {
                 el.child(
@@ -1802,10 +1803,15 @@ impl ComposerView {
             .justify_between()
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.line_green)
-                    .child("📎  ปล่อยเพื่อแนบไฟล์"),
+                    .child(icon(IconName::Paperclip, 16.0, theme.line_green))
+                    .child("ปล่อยเพื่อแนบไฟล์"),
             )
             .child(
                 div()
@@ -1855,8 +1861,7 @@ impl ComposerView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(22.0))
-                            .child("🖼")
+                            .child(icon(IconName::Photo, 24.0, theme.secondary))
                             .into_any_element()
                     }
                 }
@@ -1868,9 +1873,7 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(24.0))
-                    .text_color(rgb(0x6c5ce7))
-                    .child("▶")
+                    .child(icon(IconName::Play, 22.0, rgb(0x6c5ce7).into()))
                     .into_any_element(),
                 DroppedFileKind::File => div()
                     .w(px(84.0))
@@ -1880,9 +1883,7 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(24.0))
-                    .text_color(theme.line_green)
-                    .child("📄")
+                    .child(icon(IconName::Doc, 24.0, theme.line_green))
                     .into_any_element(),
             };
 

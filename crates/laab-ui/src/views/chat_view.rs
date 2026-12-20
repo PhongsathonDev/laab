@@ -21,6 +21,7 @@ use crate::components::avatar::{AvatarProps, render_avatar};
 use crate::components::context_menu::{
     ContextMenuItem, ContextMenuState, MenuAction, render_context_menu,
 };
+use crate::components::icons::{IconName, icon};
 use crate::components::in_chat_search::{InChatSearchBar, InChatSearchEvent};
 use crate::components::rich_menu::{RichMenuEvent, RichMenuView};
 use crate::runtime::TokioBridge;
@@ -671,13 +672,19 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(13.5))
-                    .text_color(if muted { theme.badge_red } else { theme.secondary })
-                    .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                    .hover(|s| s.bg(theme.subtle_accent()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_mute(cx);
                     }))
-                    .child(if muted { "🔇" } else { "🔔" }),
+                    .child(icon(
+                        if muted {
+                            IconName::BellSlash
+                        } else {
+                            IconName::Bell
+                        },
+                        16.0,
+                        if muted { theme.badge_red } else { theme.secondary },
+                    )),
             )
             .child({
                 let search_open = self.in_chat_search.read(cx).is_open();
@@ -690,17 +697,19 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(14.0))
-                    .text_color(if search_open {
-                        theme.line_green
-                    } else {
-                        theme.secondary
-                    })
-                    .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                    .hover(|s| s.bg(theme.subtle_accent()))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_search(window, cx);
                     }))
-                    .child("🔍")
+                    .child(icon(
+                        IconName::Search,
+                        16.0,
+                        if search_open {
+                            theme.line_green
+                        } else {
+                            theme.secondary
+                        },
+                    ))
             })
             .child(
                 div()
@@ -712,15 +721,13 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(14.0))
-                    .text_color(theme.secondary)
-                    .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                    .hover(|s| s.bg(theme.subtle_accent()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(chat) = this.chat.clone() {
                             cx.emit(ChatViewEvent::OpenCalendar(chat));
                         }
                     }))
-                    .child("📅"),
+                    .child(icon(IconName::Calendar, 16.0, theme.secondary)),
             )
             .child(
                 div()
@@ -732,15 +739,13 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(14.0))
-                    .text_color(theme.secondary)
-                    .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                    .hover(|s| s.bg(theme.subtle_accent()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(chat) = this.chat.clone() {
                             cx.emit(ChatViewEvent::OpenInfo(chat));
                         }
                     }))
-                    .child("ⓘ"),
+                    .child(icon(IconName::Info, 16.0, theme.secondary)),
             )
             .child(
                 div()

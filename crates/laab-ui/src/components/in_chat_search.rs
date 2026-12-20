@@ -12,6 +12,7 @@ use gpui::{
 };
 use laab_core::model::Message;
 
+use crate::components::icons::{IconName, icon};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::theme::Theme;
 
@@ -335,13 +336,7 @@ impl InChatSearchBar {
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_capture_key_down(ev, window, cx);
             }))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(13.0))
-                    .text_color(theme.secondary)
-                    .child("🔍"),
-            )
+            .child(icon(IconName::Search, 14.0, theme.secondary))
             .child(
                 div().flex_1().min_w_0().child(
                     self.input.update(cx, |inp, cx| {
@@ -377,12 +372,12 @@ impl InChatSearchBar {
                     .when(!has_hits, |el| el.opacity(0.35))
                     .when(has_hits, |el| {
                         el.cursor_pointer()
-                            .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                            .hover(|s| s.bg(theme.subtle_accent()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.step(-1, cx);
                             }))
                     })
-                    .child("↑"),
+                    .child(icon(IconName::ArrowUp, 13.0, theme.secondary)),
             )
             .child(
                 div()
@@ -398,12 +393,12 @@ impl InChatSearchBar {
                     .when(!has_hits, |el| el.opacity(0.35))
                     .when(has_hits, |el| {
                         el.cursor_pointer()
-                            .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                            .hover(|s| s.bg(theme.subtle_accent()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.step(1, cx);
                             }))
                     })
-                    .child("↓"),
+                    .child(icon(IconName::ArrowDown, 13.0, theme.secondary)),
             )
             .child(
                 div()
@@ -418,11 +413,11 @@ impl InChatSearchBar {
                     .text_size(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.secondary)
-                    .hover(|s| s.bg(theme.subtle_accent()).text_color(theme.primary))
+                    .hover(|s| s.bg(theme.subtle_accent()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close(cx);
                     }))
-                    .child("×"),
+                    .child(icon(IconName::Close, 13.0, theme.secondary)),
             );
 
         Some(bar.into_any_element())

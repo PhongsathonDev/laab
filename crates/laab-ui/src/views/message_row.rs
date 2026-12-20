@@ -17,6 +17,7 @@ use laab_core::reads::{compare_ids, is_numeric_id};
 use crate::components::audio_player::{AudioToggleCallback, render_audio_player};
 use crate::components::avatar::{AvatarProps, render_avatar};
 use crate::components::flex_card::{FlexActionCallback, parse_flex, render_flex_card};
+use crate::components::icons::{IconName, icon};
 use crate::components::link_card::{self, preview_url, render_link_card};
 use crate::components::reactions::render_reaction_badge;
 use crate::components::rich_text::{MentionCallback, render_rich_text_with_search};
@@ -743,8 +744,13 @@ fn render_bubble_content(
             .text_color(text_color)
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("🔒 Letter Sealing"),
+                    .child(icon(IconName::Lock, 13.0, text_color))
+                    .child("Letter Sealing"),
             )
             .child(
                 div()
@@ -756,7 +762,11 @@ fn render_bubble_content(
 
     match m.content_type.as_str() {
         "CALL" => {
-            let icon = if call_kind_is_video(m) { "📹" } else { "📞" };
+            let call_icon = if call_kind_is_video(m) {
+                IconName::Video
+            } else {
+                IconName::Phone
+            };
             div()
                 .flex()
                 .flex_row()
@@ -766,7 +776,7 @@ fn render_bubble_content(
                 .py(px(2.0))
                 .text_size(px(13.5))
                 .text_color(text_color)
-                .child(div().flex_shrink_0().text_size(px(15.0)).child(icon))
+                .child(icon(call_icon, 15.0, text_color))
                 .child(call_bubble_label(m))
                 .into_any_element()
         }
@@ -958,7 +968,7 @@ fn render_media_image(m: &Message, ctx: &RowRenderContext<'_>, cx: &mut App) -> 
             .justify_center()
             .gap(px(4.0))
             .text_color(theme.secondary)
-            .child(div().text_size(px(24.0)).child("🖼"))
+            .child(icon(IconName::Photo, 26.0, theme.secondary))
             .child(div().text_size(px(12.0)).child("รูปภาพ"))
             .into_any_element()
     };
@@ -999,7 +1009,7 @@ fn render_media_video(m: &Message, ctx: &RowRenderContext<'_>, cx: &mut App) -> 
             .justify_center()
             .gap(px(4.0))
             .text_color(theme.secondary)
-            .child(div().text_size(px(24.0)).child("🎬"))
+            .child(icon(IconName::Video, 26.0, theme.secondary))
             .child(div().text_size(px(12.0)).child("วิดีโอ"))
             .into_any_element()
     };
@@ -1030,9 +1040,7 @@ fn render_media_video(m: &Message, ctx: &RowRenderContext<'_>, cx: &mut App) -> 
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(18.0))
-                        .text_color(rgb(0xffffff))
-                        .child("▶"),
+                        .child(icon(IconName::Play, 18.0, rgb(0xffffff).into())),
                 ),
         );
 
@@ -1076,7 +1084,7 @@ fn render_sticker(m: &Message, theme: Theme, cx: &mut App) -> AnyElement {
         .items_center()
         .gap(px(2.0))
         .text_color(theme.secondary)
-        .child(div().text_size(px(26.0)).child("😊"))
+        .child(icon(IconName::Smile, 26.0, theme.secondary))
         .child(div().text_size(px(11.5)).child("สติกเกอร์"))
         .into_any_element()
 }
@@ -1131,8 +1139,7 @@ fn render_file_card(m: &Message, ctx: &RowRenderContext<'_>) -> AnyElement {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(18.0))
-                        .child("📄"),
+                        .child(icon(IconName::Doc, 20.0, theme.secondary)),
                 )
                 .child(
                     div()
@@ -1207,8 +1214,7 @@ fn render_location_card(m: &Message, text_color: gpui::Hsla, theme: Theme) -> An
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(18.0))
-                .child("📍"),
+                .child(icon(IconName::Place, 18.0, text_color)),
         )
         .child(
             div()
@@ -1935,12 +1941,7 @@ fn render_message_row(
         .items_center()
         .gap(px(3.0));
     if is_bookmarked && m.mine {
-        time_row = time_row.child(
-            div()
-                .text_size(px(10.0))
-                .text_color(theme.bookmark)
-                .child("★"),
-        );
+        time_row = time_row.child(icon(IconName::BookmarkFilled, 10.0, theme.bookmark));
     }
     time_row = time_row.child(
         div()
@@ -1949,12 +1950,7 @@ fn render_message_row(
             .child(time_str),
     );
     if is_bookmarked && !m.mine {
-        time_row = time_row.child(
-            div()
-                .text_size(px(10.0))
-                .text_color(theme.bookmark)
-                .child("★"),
-        );
+        time_row = time_row.child(icon(IconName::BookmarkFilled, 10.0, theme.bookmark));
     }
     meta = meta.child(time_row);
 

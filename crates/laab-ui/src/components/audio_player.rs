@@ -14,6 +14,7 @@ use gpui::{
 use laab_core::service::LaabService;
 use rodio::{Decoder, OutputStream, Sink, Source};
 
+use crate::components::icons::{IconName, icon};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 
@@ -462,10 +463,10 @@ pub fn render_audio_player(
     };
     let btn_fg = if mine { fg } else { rgb(0xffffff).into() };
 
-    let icon = match &status {
-        AudioStatus::Playing => "⏸",
-        AudioStatus::Loading => "…",
-        _ => "▶",
+    let btn_content: AnyElement = match &status {
+        AudioStatus::Playing => icon(IconName::Pause, 13.0, btn_fg).into_any_element(),
+        AudioStatus::Loading => div().text_size(px(12.0)).text_color(btn_fg).child("…").into_any_element(),
+        _ => icon(IconName::Play, 13.0, btn_fg).into_any_element(),
     };
     let ratio = progress_ratio(pos_ms, total_ms);
     let label = match &status {
@@ -501,7 +502,7 @@ pub fn render_audio_player(
         .on_click(move |_, window, cx| {
             on_toggle(id_owned.clone(), duration_ms, window, cx);
         })
-        .child(icon);
+        .child(btn_content);
 
     let bar_width = 148.0;
     let fill_width = (bar_width * ratio).clamp(0.0, bar_width);

@@ -9,6 +9,7 @@ use laab_core::model::{Chat, Session};
 
 use crate::app::LaabApp;
 use crate::components::avatar::{AvatarProps, render_avatar};
+use crate::components::icons::{IconName, icon};
 use crate::theme::{Theme, ThemeMode};
 
 /// Left navigation rail width, matching `desktop/src/components/Rail.tsx`.
@@ -95,8 +96,8 @@ pub fn render_rail(
         .map(|p| (p.mid.as_str(), p.display_name.as_str()))
         .unwrap_or(("", "ลาบ"));
     let mode_icon = match theme.mode {
-        ThemeMode::Light => "☾",
-        ThemeMode::Dark => "☼",
+        ThemeMode::Light => IconName::Moon,
+        ThemeMode::Dark => IconName::Sun,
     };
 
     let mut rail = div()
@@ -145,6 +146,11 @@ pub fn render_rail(
         .child(avatar_el);
 
     // Chats button + unread badge
+    let chats_color = if active_page == RailPage::Chats {
+        theme.rail_icon_active
+    } else {
+        theme.rail_icon
+    };
     let mut chats_btn = div()
         .id("rail-btn-chats")
         .relative()
@@ -155,12 +161,6 @@ pub fn render_rail(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(18.0))
-        .text_color(if active_page == RailPage::Chats {
-            theme.rail_icon_active
-        } else {
-            theme.rail_icon
-        })
         .when_else(
             active_page == RailPage::Chats,
             |s| {
@@ -168,12 +168,12 @@ pub fn render_rail(
                     s.border_1().border_color(theme.separator)
                 })
             },
-            |s| s.hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active)),
+            |s| s.hover(|h| h.bg(theme.subtle_accent())),
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.select_rail_page(RailPage::Chats, cx);
         }))
-        .child("💬");
+        .child(icon(IconName::Bubble, 20.0, chats_color));
 
     if let Some(label) = badge {
         chats_btn = chats_btn.child(
@@ -197,6 +197,11 @@ pub fn render_rail(
     }
 
     // Bookmarks button
+    let bookmarks_color = if active_page == RailPage::Bookmarks {
+        theme.rail_icon_active
+    } else {
+        theme.rail_icon
+    };
     let bookmarks_btn = div()
         .id("rail-btn-bookmarks")
         .w(px(44.0))
@@ -206,21 +211,23 @@ pub fn render_rail(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(18.0))
-        .text_color(if active_page == RailPage::Bookmarks {
-            theme.rail_icon_active
-        } else {
-            theme.rail_icon
-        })
         .when_else(
             active_page == RailPage::Bookmarks,
             |s| s.bg(theme.subtle_accent()),
-            |s| s.hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active)),
+            |s| s.hover(|h| h.bg(theme.subtle_accent())),
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.select_rail_page(RailPage::Bookmarks, cx);
         }))
-        .child("★");
+        .child(icon(
+            if active_page == RailPage::Bookmarks {
+                IconName::BookmarkFilled
+            } else {
+                IconName::Bookmark
+            },
+            19.0,
+            bookmarks_color,
+        ));
 
     // Calendar button (opens standalone all-calendars window)
     let calendar_btn = div()
@@ -232,9 +239,7 @@ pub fn render_rail(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(17.0))
-        .text_color(theme.rail_icon)
-        .hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active))
+        .hover(|h| h.bg(theme.subtle_accent()))
         .on_click(cx.listener(|this, _, _, cx| {
             this.open_calendar(
                 crate::util::calendar::ALL_CALENDARS.to_string(),
@@ -243,7 +248,7 @@ pub fn render_rail(
                 cx,
             );
         }))
-        .child("📅");
+        .child(icon(IconName::Calendar, 19.0, theme.rail_icon));
 
     // Search button (Ctrl+K hint)
     let search_btn = div()
@@ -256,12 +261,12 @@ pub fn render_rail(
         .flex_col()
         .items_center()
         .justify_center()
-        .text_color(theme.rail_icon)
-        .hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active))
+        .gap(px(1.0))
+        .hover(|h| h.bg(theme.subtle_accent()))
         .on_click(cx.listener(|this, _, window, cx| {
             this.open_search_palette(window, cx);
         }))
-        .child(div().text_size(px(16.0)).line_height(px(16.0)).child("⌕"))
+        .child(icon(IconName::Search, 17.0, theme.rail_icon))
         .child(div().text_size(px(8.5)).text_color(theme.secondary).child("Ctrl+K"));
 
     top = top
@@ -281,14 +286,17 @@ pub fn render_rail(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(17.0))
-        .text_color(theme.rail_icon)
-        .hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active))
+        .hover(|h| h.bg(theme.subtle_accent()))
         .on_click(cx.listener(|this, _, _, cx| {
             this.toggle_theme(cx);
         }))
-        .child(mode_icon);
+        .child(icon(mode_icon, 18.0, theme.rail_icon));
 
+    let more_color = if menu_open {
+        theme.rail_icon_active
+    } else {
+        theme.rail_icon
+    };
     let more_btn = div()
         .id("rail-btn-more")
         .w(px(44.0))
@@ -298,22 +306,15 @@ pub fn render_rail(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(18.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(if menu_open {
-            theme.rail_icon_active
-        } else {
-            theme.rail_icon
-        })
         .when_else(
             menu_open,
             |s| s.bg(theme.subtle_accent()),
-            |s| s.hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active)),
+            |s| s.hover(|h| h.bg(theme.subtle_accent())),
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.toggle_rail_menu(cx);
         }))
-        .child("⋯");
+        .child(icon(IconName::More, 19.0, more_color));
 
     let bottom = div()
         .flex()

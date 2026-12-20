@@ -9,6 +9,7 @@ use laab_core::model::Session;
 use laab_core::service::LaabService;
 use qrcode::{Color, EcLevel, QrCode};
 
+use crate::components::icons::{IconName, icon};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::runtime::TokioBridge;
 use crate::theme::{Theme, ThemeMode};
@@ -452,8 +453,8 @@ impl LoginView {
         let has_pin = self.session.pin.is_some();
         let has_qr = self.qr_cache.is_some();
         let mode_icon = match theme.mode {
-            ThemeMode::Light => "☾",
-            ThemeMode::Dark => "☼",
+            ThemeMode::Light => IconName::Moon,
+            ThemeMode::Dark => IconName::Sun,
         };
 
         let mut root = div()
@@ -483,13 +484,11 @@ impl LoginView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(16.0))
-                .text_color(theme.primary)
                 .hover(|h| h.bg(theme.row_hover))
                 .on_click(move |_, window, cx| {
                     on_toggle_theme(window, cx);
                 })
-                .child(mode_icon),
+                .child(icon(mode_icon, 18.0, theme.primary)),
         );
 
         // Brand emblem + title + status

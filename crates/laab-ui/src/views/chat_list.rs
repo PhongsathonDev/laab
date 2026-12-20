@@ -19,6 +19,7 @@ use crate::components::avatar::{color_for as avatar_color, initial_for as avatar
 use crate::components::context_menu::{
     ContextMenuItem, ContextMenuState, MenuAction, render_context_menu,
 };
+use crate::components::icons::{IconName, icon};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
@@ -1126,7 +1127,7 @@ impl ChatListView {
                 window.focus(&handle, cx);
                 cx.notify();
             }))
-            .child(div().text_size(px(13.0)).text_color(theme.secondary).child("⌕"))
+            .child(icon(IconName::Search, 14.0, theme.secondary))
             .child(div().flex_1().min_w_0().overflow_hidden().child(search_el));
 
         if has_query {
@@ -1147,7 +1148,7 @@ impl ChatListView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_query(window, cx);
                     }))
-                    .child("✕"),
+                    .child(icon(IconName::Close, 9.5, theme.list)),
             );
         }
 
@@ -1180,7 +1181,15 @@ impl ChatListView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_sort(cx);
                     }))
-                    .child("⇅")
+                    .child(icon(
+                        IconName::Sort,
+                        13.0,
+                        if self.sort == ChatSort::Unread {
+                            theme.line_green
+                        } else {
+                            theme.secondary
+                        },
+                    ))
                     .child(self.sort.label()),
             )
     }
@@ -1207,7 +1216,7 @@ impl ChatListView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_filter(ChatFilter::All, cx);
                     }))
-                    .child("‹")
+                    .child(icon(IconName::ChevronLeft, 13.0, theme.secondary))
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
@@ -1248,7 +1257,7 @@ impl ChatListView {
                         .justify_center()
                         .text_size(px(14.0))
                         .text_color(theme.secondary)
-                        .child("✉")
+                        .child(icon(IconName::Mail, 16.0, theme.secondary))
                         .when(unread, |s| {
                             s.child(
                                 div()
@@ -1353,7 +1362,15 @@ impl ChatListView {
                     .justify_center()
                     .text_size(px(19.0))
                     .text_color(theme.line_green)
-                    .child(if open { "📂" } else { "📁" }),
+                    .child(icon(
+                        if open {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Folder
+                        },
+                        20.0,
+                        theme.line_green,
+                    )),
             )
             .child(
                 div()
@@ -1387,9 +1404,17 @@ impl ChatListView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.secondary)
-                                    .child(if open { "▾" } else { "▸" }),
+                                    .flex()
+                                    .items_center()
+                                    .child(icon(
+                                        if open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        11.0,
+                                        theme.secondary,
+                                    )),
                             )
                             .child(
                                 div()
@@ -1520,9 +1545,7 @@ impl ChatListView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(9.0))
-                    .text_color(rgb(0xffffff))
-                    .child("📌"),
+                    .child(icon(IconName::Pin, 9.0, rgb(0xffffff).into())),
             );
         }
 
@@ -1619,10 +1642,7 @@ impl ChatListView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(9.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .child("✓"),
+                                        .child(icon(IconName::Check, 9.0, rgb(0xffffff).into())),
                                 )
                             })
                             .when_some(
@@ -1645,9 +1665,9 @@ impl ChatListView {
                                 el.child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.secondary)
-                                        .child("🔕"),
+                                        .flex()
+                                        .items_center()
+                                        .child(icon(IconName::BellSlash, 12.0, theme.secondary)),
                                 )
                             })
                             .child(

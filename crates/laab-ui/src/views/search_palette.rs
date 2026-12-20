@@ -17,6 +17,7 @@ use laab_core::model::{Chat, SearchHit, SearchKind};
 use laab_core::service::LaabService;
 
 use crate::components::avatar::{AvatarProps, render_avatar};
+use crate::components::icons::{IconName, icon};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
@@ -476,9 +477,7 @@ impl SearchPaletteView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(18.0))
-                            .text_color(theme.secondary)
-                            .child("📄")
+                            .child(icon(IconName::Doc, 19.0, theme.secondary))
                             .into_any_element()
                     } else {
                         render_avatar(AvatarProps::new(&hit.chat_id, avatar_name, 40.0), theme, cx)
@@ -602,13 +601,7 @@ impl SearchPaletteView {
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(16.0))
-                            .text_color(theme.secondary)
-                            .child("⌕"),
-                    )
+                    .child(icon(IconName::Search, 16.0, theme.secondary))
                     .child(
                         div().flex_1().min_w_0().child(
                             self.input.update(cx, |inp, cx| {
