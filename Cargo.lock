@@ -3782,7 +3782,7 @@ dependencies = [
 
 [[package]]
 name = "laab-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3815,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "laab-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
