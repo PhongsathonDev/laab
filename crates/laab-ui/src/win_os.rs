@@ -463,6 +463,8 @@ mod imp {
 
     /// Acquires the single-instance named mutex. If another instance is already running,
     /// forwards `deep_link` (or a `SHOW` request) to it via `WM_COPYDATA` and returns `None`.
+    /// When restarted by the portable self-updater (`LAAB_UPDATE_RESTART_WAIT`), retries
+    /// briefly so the exiting older process can release the mutex first.
     pub fn acquire_single_instance(
         demo: bool,
         deep_link: Option<&str>,
@@ -473,16 +475,29 @@ mod imp {
             SINGLE_INSTANCE_MUTEX
         };
         let wide = wide_null(name);
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.ok()?;
-        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        if already_exists {
-            notify_existing_instance(demo, deep_link);
+        let max_attempts = if std::env::var_os(laab_core::updater::UPDATE_RESTART_WAIT_ENV).is_some()
+        {
+            60
+        } else {
+            1
+        };
+
+        for attempt in 0..max_attempts {
+            let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.ok()?;
+            let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if !already_exists {
+                return Some(SingleInstanceGuard { handle });
+            }
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            return None;
+            if attempt + 1 < max_attempts {
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
-        Some(SingleInstanceGuard { handle })
+
+        notify_existing_instance(demo, deep_link);
+        None
     }
 
     fn notify_existing_instance(demo: bool, deep_link: Option<&str>) {

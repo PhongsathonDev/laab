@@ -17,6 +17,10 @@ pub const UPDATE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyB
 pub const UPDATE_ENDPOINT: &str =
     "https://github.com/softnetics/laab/releases/latest/download/latest.json";
 
+/// Environment variable set on the spawned replacement process after a portable self-update
+/// so it waits briefly for the exiting process to release the single-instance mutex.
+pub const UPDATE_RESTART_WAIT_ENV: &str = "LAAB_UPDATE_RESTART_WAIT";
+
 /// Preferred platform keys to look up in `latest.json` on Windows x86_64.
 pub const WINDOWS_PLATFORM_KEYS: &[&str] = &[
     "windows-x86_64",
@@ -227,6 +231,7 @@ pub fn apply_update_and_spawn(update: &DownloadedUpdate) -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::process::Command::new(&current_exe)
         .args(args)
+        .env(UPDATE_RESTART_WAIT_ENV, "1")
         .spawn()
         .context("restart updated executable")?;
     Ok(())
