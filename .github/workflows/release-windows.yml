@@ -32,7 +32,9 @@ jobs:
   release-windows:
     runs-on: windows-latest
     timeout-minutes: 60
-    shell: pwsh
+    defaults:
+      run:
+        shell: pwsh
     env:
       INPUT_VERSION: ${{ inputs.version }}
       DRAFT: ${{ inputs.draft }}
