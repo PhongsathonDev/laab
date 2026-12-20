@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext, Context, Entity, FontFallbacks, FontWeight, InteractiveElement, IntoElement,
+    App, AppContext, Context, Entity, FontFallbacks, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use laab_core::events::CoreEvent;
@@ -13,8 +13,10 @@ use laab_core::service::LaabService;
 use crate::image_cache;
 use crate::runtime::TokioBridge;
 use crate::theme::{Theme, ThemeMode};
+use crate::views::bookmarks::BookmarksView;
 use crate::views::chat_list::ChatListView;
 use crate::views::chat_view::{ChatView, ChatViewEvent};
+use crate::views::forward_sheet::{ForwardSheetEvent, ForwardSheetView};
 use crate::views::login::{LoginView, is_authenticated_state};
 use crate::views::message_row::{StringCallback, UnitCallback};
 use crate::views::rail::{RailPage, render_rail, render_rail_menu, unread_badge_count};
@@ -44,7 +46,9 @@ pub struct LaabApp {
     selected_chat: Option<Chat>,
     login_view: Entity<LoginView>,
     chat_list_view: Entity<ChatListView>,
+    bookmarks_view: Entity<BookmarksView>,
     chat_view: Entity<ChatView>,
+    forward_sheet: Entity<ForwardSheetView>,
 }
 
 impl LaabApp {
@@ -85,18 +89,69 @@ impl LaabApp {
             let s = service.clone();
             let b = bridge.clone();
             let mid = my_mid.clone();
-            cx.new(|cx| ChatView::new(s, b, mid, my_name, on_notice, cx))
+            cx.new(|cx| ChatView::new(s, b, mid, my_name, on_notice, window, cx))
         };
-        cx.subscribe(&chat_view, |app, _, event: &ChatViewEvent, cx| match event {
+        cx.subscribe_in(&chat_view, window, |app, _, event: &ChatViewEvent, window, cx| match event {
             ChatViewEvent::Notice(msg) => app.notify_status(msg.clone(), cx),
+            ChatViewEvent::Forward(msg) => {
+                let chat_id = msg.chat_id.clone();
+                let msg = msg.clone();
+                app.forward_sheet.update(cx, |sheet, cx| {
+                    sheet.open(chat_id, msg, window, cx);
+                });
+                cx.notify();
+            }
+            ChatViewEvent::OpenAllBookmarks => {
+                app.active_page = RailPage::Bookmarks;
+                app.bookmarks_view.update(cx, |view, cx| view.reload(cx));
+                cx.notify();
+            }
         })
         .detach();
+
+        let forward_sheet = {
+            let s = service.clone();
+            let b = bridge.clone();
+            cx.new(|cx| ForwardSheetView::new(s, b, cx))
+        };
+        cx.subscribe(&forward_sheet, |app, _, event: &ForwardSheetEvent, cx| match event {
+            ForwardSheetEvent::Close => cx.notify(),
+            ForwardSheetEvent::Notice(msg) => app.notify_status(msg.clone(), cx),
+        })
+        .detach();
+
+        let weak_for_bm_jump = weak.clone();
+        let weak_for_bm_notice = weak.clone();
+        let bookmarks_view = {
+            let s = service.clone();
+            cx.new(|_| {
+                let mut view = BookmarksView::new(s);
+                view.set_on_jump(Rc::new(move |bookmark, window, cx| {
+                    let window_active = window.is_window_active();
+                    let _ = weak_for_bm_jump.update(cx, |app, cx| {
+                        app.open_chat_by_id(
+                            &bookmark.chat_id,
+                            Some(&bookmark.message_id),
+                            window_active,
+                            cx,
+                        );
+                    });
+                }));
+                view.set_on_notice(Rc::new(move |msg, _, cx| {
+                    let _ = weak_for_bm_notice.update(cx, |app, cx| {
+                        app.notify_status(msg, cx);
+                    });
+                }));
+                view
+            })
+        };
 
         let weak_for_select = weak.clone();
         let chat_list_view = {
             let s = service.clone();
+            let b = bridge.clone();
             cx.new(|cx| {
-                let mut view = ChatListView::new(s, my_mid, cx);
+                let mut view = ChatListView::new(s, b, my_mid, cx);
                 view.set_on_select(Rc::new(move |chat, window, cx| {
                     let window_active = window.is_window_active();
                     let _ = weak_for_select.update(cx, |app, cx| {
@@ -140,7 +195,9 @@ impl LaabApp {
             selected_chat: None,
             login_view,
             chat_list_view,
+            bookmarks_view,
             chat_view,
+            forward_sheet,
         }
     }
 
@@ -149,6 +206,26 @@ impl LaabApp {
             .list_chats()
             .map(|list| list.chats.iter().map(unread_badge_count).sum())
             .unwrap_or(0)
+    }
+
+    pub fn open_chat_by_id(
+        &mut self,
+        chat_id: &str,
+        message_id: Option<&str>,
+        window_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(list) = self.service.list_chats()
+            && let Some(chat) = list.chats.into_iter().find(|c| c.id == chat_id)
+        {
+            self.active_page = RailPage::Chats;
+            self.select_chat(chat, window_active, cx);
+            if let Some(mid) = message_id {
+                self.chat_view.update(cx, |view, cx| {
+                    view.focus_message(mid, cx);
+                });
+            }
+        }
     }
 
     pub fn select_chat(&mut self, chat: Chat, window_active: bool, cx: &mut Context<Self>) {
@@ -226,6 +303,8 @@ impl LaabApp {
             }
             CoreEvent::BookmarksChanged => {
                 self.last_event = Some("BookmarksChanged".into());
+                self.bookmarks_view.update(cx, |view, cx| view.reload(cx));
+                self.chat_view.update(cx, |view, cx| view.on_bookmarks_changed(cx));
             }
             CoreEvent::MessagesChanged { chat_id } => {
                 self.last_event = Some(format!("MessagesChanged({chat_id})"));
@@ -245,13 +324,9 @@ impl LaabApp {
                     view.on_members_changed(&chat_id, cx);
                 });
             }
-            CoreEvent::OpenChat { chat_id, .. } => {
+            CoreEvent::OpenChat { chat_id, message_id } => {
                 self.last_event = Some(format!("OpenChat({chat_id})"));
-                if let Ok(list) = self.service.list_chats()
-                    && let Some(chat) = list.chats.into_iter().find(|c| c.id == chat_id)
-                {
-                    self.select_chat(chat, true, cx);
-                }
+                self.open_chat_by_id(&chat_id, message_id.as_deref(), true, cx);
             }
         }
     }
@@ -264,6 +339,9 @@ impl LaabApp {
     pub fn select_rail_page(&mut self, page: RailPage, cx: &mut Context<Self>) {
         self.active_page = page;
         self.status_notice = None;
+        if page == RailPage::Bookmarks {
+            self.bookmarks_view.update(cx, |view, cx| view.reload(cx));
+        }
         cx.notify();
     }
 
@@ -383,44 +461,31 @@ impl LaabApp {
         Theme::for_mode(self.theme_mode)
     }
 
-    fn render_list_pane(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_list_pane(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         if self.active_page == RailPage::Bookmarks {
+            let bm_el = self
+                .bookmarks_view
+                .update(cx, |view, cx| view.render_themed(theme, cx));
             return div()
                 .id("chat-list-pane")
                 .w(px(DEFAULT_LIST_WIDTH))
                 .min_w(px(MIN_LIST_WIDTH))
                 .h_full()
                 .flex_shrink_0()
-                .flex()
-                .flex_col()
+                .overflow_hidden()
                 .bg(theme.list)
-                .child(
-                    div()
-                        .h(px(46.0))
-                        .px(px(16.0))
-                        .flex()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(theme.separator)
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.primary)
-                        .child("บุ๊กมาร์ก"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .p(px(20.0))
-                        .text_size(px(12.5))
-                        .text_color(theme.secondary)
-                        .child("รายการบุ๊กมาร์กจะถูกเพิ่มใน Phase 11"),
-                )
+                .child(bm_el)
                 .into_any_element();
         }
 
         let list_el = self
             .chat_list_view
-            .update(cx, |view, cx| view.render_themed(theme, cx).into_any_element());
+            .update(cx, |view, cx| view.render_themed(theme, window, cx).into_any_element());
 
         div()
             .id("chat-list-pane")
@@ -481,7 +546,7 @@ impl LaabApp {
                 cx,
             ))
             .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(theme.separator))
-            .child(self.render_list_pane(theme, cx))
+            .child(self.render_list_pane(theme, window, cx))
             .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(theme.separator))
             .child(self.render_chat_pane(theme, window, cx));
 
@@ -517,6 +582,13 @@ impl LaabApp {
                 theme,
                 cx,
             ));
+        }
+
+        if let Some(sheet) = self
+            .forward_sheet
+            .update(cx, |view, cx| view.render_themed(theme, window, cx))
+        {
+            workspace = workspace.child(sheet);
         }
 
         workspace

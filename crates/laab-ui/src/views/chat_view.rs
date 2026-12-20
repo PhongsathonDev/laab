@@ -1,30 +1,44 @@
 //! Chat detail pane combining the chat header (`Avatar`, name, member count,
 //! mute/search/info controls) and the virtualized [`TimelineView`].
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, ExternalPaths, FontWeight,
     InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window,
     div, prelude::FluentBuilder, px, rgb,
 };
-use laab_core::model::Chat;
+use laab_core::model::{Chat, Message};
 use laab_core::service::LaabService;
+use laab_core::store::Bookmark;
 
 use crate::app::MIN_DETAIL_WIDTH;
+use crate::components::announcements::{
+    Announcement, AnnouncementCallbacks, load_announcements, message_id_from_link,
+    render_announcements_bar,
+};
 use crate::components::avatar::{AvatarProps, render_avatar};
+use crate::components::context_menu::{
+    ContextMenuItem, ContextMenuState, MenuAction, render_context_menu,
+};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
+use crate::views::bookmarks::{BookmarksBarCallbacks, render_bookmarks_bar};
 use crate::views::composer::{ComposerEvent, ComposerView};
 use crate::views::message_row::{StringCallback, UnitCallback};
 use crate::views::sticker_panel::{StickerPanelEvent, StickerPanelView};
-use crate::views::timeline::TimelineView;
+use crate::views::timeline::{TimelineEvent, TimelineView};
 
 /// Events emitted by [`ChatView`] up to [`crate::app::LaabApp`].
 #[derive(Debug, Clone)]
 pub enum ChatViewEvent {
     Notice(String),
+    Forward(Message),
+    OpenAllBookmarks,
 }
 
-/// Right-hand chat view holding the header, virtualized timeline, sticker panel, and composer.
+/// Right-hand chat view holding the header, announcements/bookmarks bars,
+/// virtualized timeline, sticker panel, and composer.
 pub struct ChatView {
     service: LaabService,
     bridge: TokioBridge,
@@ -33,6 +47,12 @@ pub struct ChatView {
     timeline: Entity<TimelineView>,
     composer: Entity<ComposerView>,
     sticker_panel: Entity<StickerPanelView>,
+    announcements: Vec<Announcement>,
+    announcement_dismissed: Option<String>,
+    announcements_open: bool,
+    announcement_menu: Option<ContextMenuState>,
+    chat_bookmarks: Vec<Bookmark>,
+    bookmarks_open: bool,
     sticker_open: bool,
     info_open: bool,
 }
@@ -46,6 +66,7 @@ impl ChatView {
         my_mid: Option<String>,
         my_name: Option<String>,
         on_notice: StringCallback,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let timeline = {
@@ -64,6 +85,30 @@ impl ChatView {
             let b = bridge.clone();
             cx.new(|cx| StickerPanelView::new(s, b, cx))
         };
+
+        cx.subscribe_in(&timeline, window, |this, _, event: &TimelineEvent, window, cx| {
+            match event {
+                TimelineEvent::Reply {
+                    message,
+                    sender_name,
+                } => {
+                    this.composer.update(cx, |c, cx| {
+                        c.set_reply_to(Some(message.clone()), Some(sender_name.clone()), cx);
+                        c.focus(window, cx);
+                    });
+                }
+                TimelineEvent::Forward(msg) => {
+                    cx.emit(ChatViewEvent::Forward(msg.clone()));
+                }
+                TimelineEvent::Notice(msg) => {
+                    cx.emit(ChatViewEvent::Notice(msg.clone()));
+                }
+                TimelineEvent::AnnouncementsChanged => {
+                    this.reload_announcements(cx);
+                }
+            }
+        })
+        .detach();
 
         cx.subscribe(&composer, |this, _, event: &ComposerEvent, cx| match event {
             ComposerEvent::ToggleStickers => {
@@ -97,6 +142,12 @@ impl ChatView {
             timeline,
             composer,
             sticker_panel,
+            announcements: Vec::new(),
+            announcement_dismissed: None,
+            announcements_open: false,
+            announcement_menu: None,
+            chat_bookmarks: Vec::new(),
+            bookmarks_open: false,
             sticker_open: false,
             info_open: false,
         }
@@ -128,6 +179,12 @@ impl ChatView {
         if prev_id != next_id {
             self.info_open = false;
             self.sticker_open = false;
+            self.announcements.clear();
+            self.announcement_dismissed = None;
+            self.announcements_open = false;
+            self.announcement_menu = None;
+            self.chat_bookmarks.clear();
+            self.bookmarks_open = false;
             let is_group = chat.as_ref().is_some_and(|c| c.kind == "group");
             let session_state = self.service.session().state;
             let disabled = !matches!(session_state.as_str(), "ready" | "demo")
@@ -145,6 +202,8 @@ impl ChatView {
             });
 
             if let Some(chat_id) = next_id {
+                self.load_bookmarks_local(&chat_id);
+                self.load_announcements_async(chat_id.clone(), cx);
                 self.open_and_mark_read(chat_id, window_active, cx);
             }
         } else if let Some(chat) = chat {
@@ -183,6 +242,129 @@ impl ChatView {
             tl.reload_members(chat_id, cx);
         });
         cx.notify();
+    }
+
+    pub fn on_bookmarks_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat_id) = self.active_chat_id().map(str::to_string) {
+            self.load_bookmarks_local(&chat_id);
+        }
+        self.timeline.update(cx, |tl, cx| {
+            tl.reload_bookmarks(cx);
+        });
+        cx.notify();
+    }
+
+    pub fn focus_message(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        let found = self.timeline.update(cx, |tl, cx| tl.focus_message(msg_id, cx));
+        if !found {
+            cx.emit(ChatViewEvent::Notice(
+                "ไม่พบข้อความต้นฉบับในรายการที่โหลดแล้ว".into(),
+            ));
+        }
+    }
+
+    fn load_bookmarks_local(&mut self, chat_id: &str) {
+        self.chat_bookmarks = self.service.bookmarks(Some(chat_id)).unwrap_or_default();
+        if self.chat_bookmarks.is_empty() {
+            self.bookmarks_open = false;
+        }
+    }
+
+    fn reload_announcements(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat_id) = self.active_chat_id().map(str::to_string) {
+            let key = format!("announcementDismissed:{chat_id}");
+            let _ = self.service.state.store().set_kv(&key, "");
+            self.announcement_dismissed = None;
+            self.load_announcements_async(chat_id, cx);
+        }
+    }
+
+    fn load_announcements_async(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let key = format!("announcementDismissed:{chat_id}");
+        self.announcement_dismissed = self
+            .service
+            .state
+            .store()
+            .get_kv(&key)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+
+        let service = self.service.clone();
+        let bridge = self.bridge.clone();
+        cx.spawn(async move |this, cx| {
+            let cid = chat_id.clone();
+            let list = bridge
+                .spawn(async move { load_announcements(&service, &cid).await })
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                if view.active_chat_id() == Some(chat_id.as_str()) {
+                    view.announcements = list;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss_announcement(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else {
+            return;
+        };
+        let Some(top) = self.announcements.first() else {
+            return;
+        };
+        let seq = top.seq.clone();
+        let key = format!("announcementDismissed:{chat_id}");
+        let _ = self.service.state.store().set_kv(&key, &seq);
+        self.announcement_dismissed = Some(seq);
+        self.announcements_open = false;
+        cx.notify();
+    }
+
+    fn remove_announcement(&mut self, announcement: Announcement, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else {
+            return;
+        };
+        if self.service.state.demo {
+            self.announcements.retain(|a| a.seq != announcement.seq);
+            if self.announcements.is_empty() {
+                self.announcements_open = false;
+            }
+            cx.emit(ChatViewEvent::Notice("เลิกประกาศแล้ว (โหมด Demo)".into()));
+            cx.notify();
+            return;
+        }
+        let Ok(seq_num) = announcement.seq.parse::<i64>() else {
+            return;
+        };
+        let state = self.service.state.clone();
+        let bridge = self.bridge.clone();
+        let cid = chat_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = bridge
+                .spawn(async move {
+                    laab_core::actions::remove_announcement(&state, &cid, seq_num).await
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                .and_then(|r| r);
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => {
+                    view.announcements.retain(|a| a.seq != announcement.seq);
+                    if view.announcements.is_empty() {
+                        view.announcements_open = false;
+                    }
+                    cx.emit(ChatViewEvent::Notice("เลิกประกาศแล้ว".into()));
+                    cx.notify();
+                }
+                Err(err) => {
+                    cx.emit(ChatViewEvent::Notice(format!("เลิกประกาศไม่สำเร็จ: {err}")));
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn mark_active_read(&mut self, cx: &mut Context<Self>) {
@@ -420,7 +602,148 @@ impl ChatView {
 
         let timeline_el = self
             .timeline
-            .update(cx, |tl, cx| tl.render_themed(theme, cx));
+            .update(cx, |tl, cx| tl.render_themed(theme, window, cx));
+
+        let weak_ann = cx.entity().downgrade();
+        let name_lookup = self.timeline.read(cx);
+        let name_for = |mid: &str| name_lookup.resolve_name(mid);
+        let announcements_el = render_announcements_bar(
+            &self.announcements,
+            self.announcement_dismissed.as_deref(),
+            self.announcements_open,
+            &name_for,
+            theme,
+            AnnouncementCallbacks {
+                on_toggle_open: {
+                    let w = weak_ann.clone();
+                    Rc::new(move |open, _, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.announcements_open = open;
+                            if open {
+                                this.bookmarks_open = false;
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_dismiss: {
+                    let w = weak_ann.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.dismiss_announcement(cx);
+                        });
+                    })
+                },
+                on_remove: {
+                    let w = weak_ann.clone();
+                    Rc::new(move |a, _, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.remove_announcement(a, cx);
+                        });
+                    })
+                },
+                on_jump: {
+                    let w = weak_ann.clone();
+                    Rc::new(move |a, _, cx| {
+                        if let Some(link) = a.link {
+                            if let Some(msg_id) = message_id_from_link(&link) {
+                                let _ = w.update(cx, |this, cx| {
+                                    this.announcements_open = false;
+                                    this.focus_message(&msg_id, cx);
+                                    cx.notify();
+                                });
+                            } else {
+                                cx.open_url(&link);
+                            }
+                        }
+                    })
+                },
+                on_context_menu: {
+                    let w = weak_ann.clone();
+                    Rc::new(move |pos, a, _, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let w_dismiss = w.clone();
+                            let w_rm = w.clone();
+                            let items = vec![
+                                ContextMenuItem::action(
+                                    "ไม่แสดงอีก",
+                                    Rc::new(move |_, cx| {
+                                        let _ = w_dismiss.update(cx, |this, cx| {
+                                            this.dismiss_announcement(cx);
+                                        });
+                                    }),
+                                ),
+                                ContextMenuItem::danger(
+                                    "เลิกประกาศ",
+                                    Rc::new(move |_, cx| {
+                                        let _ = w_rm.update(cx, |this, cx| {
+                                            this.remove_announcement(a.clone(), cx);
+                                        });
+                                    }),
+                                ),
+                            ];
+                            this.announcement_menu = Some(ContextMenuState::new(pos, items));
+                            cx.notify();
+                        });
+                    })
+                },
+            },
+        );
+
+        let weak_bm = cx.entity().downgrade();
+        let bookmarks_el = render_bookmarks_bar(
+            &self.chat_bookmarks,
+            self.bookmarks_open,
+            theme,
+            BookmarksBarCallbacks {
+                on_toggle_open: {
+                    let w = weak_bm.clone();
+                    Rc::new(move |open, _, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.bookmarks_open = open;
+                            if open {
+                                this.announcements_open = false;
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_jump: {
+                    let w = weak_bm.clone();
+                    Rc::new(move |b, _, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.bookmarks_open = false;
+                            this.focus_message(&b.message_id, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_remove: {
+                    let w = weak_bm.clone();
+                    Rc::new(move |b, _, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let _ = this.service.toggle_bookmark(
+                                &b.chat_id,
+                                &b.message_id,
+                                &b.text,
+                                false,
+                            );
+                            this.on_bookmarks_changed(cx);
+                        });
+                    })
+                },
+                on_show_all: {
+                    let w = weak_bm;
+                    Rc::new(move |_, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.bookmarks_open = false;
+                            cx.emit(ChatViewEvent::OpenAllBookmarks);
+                            cx.notify();
+                        });
+                    })
+                },
+            },
+        );
 
         let sticker_el = if self.sticker_open {
             Some(
@@ -484,11 +807,35 @@ impl ChatView {
             );
         }
 
+        if let Some(ann) = announcements_el {
+            pane = pane.child(ann);
+        }
+        if let Some(bm) = bookmarks_el {
+            pane = pane.child(bm);
+        }
+
         pane = pane.child(timeline_el);
         if let Some(sp) = sticker_el {
             pane = pane.child(sp);
         }
-        pane.child(composer_el).into_any_element()
+        pane = pane.child(composer_el);
+        if let Some(menu) = &self.announcement_menu {
+            let weak = cx.entity().downgrade();
+            let on_dismiss: MenuAction = Rc::new(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.announcement_menu = None;
+                    cx.notify();
+                });
+            });
+            pane = pane.child(render_context_menu(
+                "ann-ctx-menu",
+                menu,
+                theme,
+                window.viewport_size(),
+                on_dismiss,
+            ));
+        }
+        pane.into_any_element()
     }
 
     fn render_empty(&self, theme: Theme, on_toggle_theme: UnitCallback) -> AnyElement {

@@ -2,14 +2,14 @@
 //! for text bubbles, notices, date dividers, timestamps, and `ReadMark`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, FontWeight, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window,
-    div, hsla, img, px, rgb,
+    AnyElement, App, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton,
+    ObjectFit, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, StyledImage,
+    Window, div, hsla, img, prelude::FluentBuilder, px, rgb,
 };
 use laab_core::model::Message;
 use laab_core::reads::{compare_ids, is_numeric_id};
@@ -18,6 +18,7 @@ use crate::components::audio_player::{AudioToggleCallback, render_audio_player};
 use crate::components::avatar::{AvatarProps, render_avatar};
 use crate::components::flex_card::{FlexActionCallback, parse_flex, render_flex_card};
 use crate::components::link_card::{self, preview_url, render_link_card};
+use crate::components::reactions::render_reaction_badge;
 use crate::components::rich_text::{MentionCallback, render_rich_text};
 use crate::image_cache;
 use crate::runtime::TokioBridge;
@@ -586,12 +587,17 @@ pub fn copyable_text(m: &Message) -> String {
 /// Shared UI callback for opening or revealing a file attachment (`reveal = true` for Explorer).
 pub type FileOpenCallback = Rc<dyn Fn(Message, bool, &mut Window, &mut App)>;
 
+/// Shared UI callback for opening a message context menu at a window position.
+pub type MessageMenuCallback = Rc<dyn Fn(Message, Point<Pixels>, &mut Window, &mut App)>;
+
 /// Callbacks for interactive elements inside a message row.
 #[derive(Clone)]
 pub struct RowCallbacks {
     pub on_copy: StringCallback,
     pub on_mention: MentionCallback,
     pub on_toggle_readers: StringCallback,
+    pub on_toggle_reactions: StringCallback,
+    pub on_context_menu: MessageMenuCallback,
     pub on_open_viewer: StringCallback,
     pub on_open_file: FileOpenCallback,
     pub on_audio_toggle: AudioToggleCallback,
@@ -602,11 +608,15 @@ pub struct RowCallbacks {
 /// Context passed when rendering a single [`TimelineRow`].
 pub struct RowRenderContext<'a> {
     pub theme: Theme,
+    pub my_mid: &'a str,
     pub is_group: bool,
     pub demo: bool,
     pub bridge: Option<&'a TokioBridge>,
     pub media_dir: Option<&'a Path>,
+    pub bookmarked_ids: &'a HashSet<String>,
     pub open_readers_msg_id: Option<&'a str>,
+    pub open_reactions_msg_id: Option<&'a str>,
+    pub focused_msg_id: Option<&'a str>,
     pub name_for: &'a dyn Fn(&str) -> String,
     pub find_message: &'a dyn Fn(&str) -> Option<Message>,
     pub callbacks: &'a RowCallbacks,
@@ -1516,7 +1526,9 @@ fn render_photo_group_row(
         if is_last_odd {
             let p = &photos[i];
             let pid = p.id.clone();
+            let p_ctx = p.clone();
             let on_open = ctx.callbacks.on_open_viewer.clone();
+            let on_menu = ctx.callbacks.on_context_menu.clone();
             let cell = match image_cache::get_message_image(p, false, cx) {
                 Some(ri) => img(ImageSource::Render(ri))
                     .w(px(300.0))
@@ -1542,6 +1554,10 @@ fn render_photo_group_row(
                     .on_click(move |_, window, cx| {
                         on_open(pid.clone(), window, cx);
                     })
+                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                        cx.stop_propagation();
+                        on_menu(p_ctx.clone(), ev.position, window, cx);
+                    })
                     .child(cell),
             );
             i += 1;
@@ -1549,7 +1565,9 @@ fn render_photo_group_row(
             let mut pair = div().flex().flex_row().gap(px(2.0));
             for p in &photos[i..(i + 2).min(photos.len())] {
                 let pid = p.id.clone();
+                let p_ctx = p.clone();
                 let on_open = ctx.callbacks.on_open_viewer.clone();
+                let on_menu = ctx.callbacks.on_context_menu.clone();
                 let cell = match image_cache::get_message_image(p, false, cx) {
                     Some(ri) => img(ImageSource::Render(ri))
                         .w(px(149.0))
@@ -1574,6 +1592,10 @@ fn render_photo_group_row(
                         .hover(|s| s.opacity(0.92))
                         .on_click(move |_, window, cx| {
                             on_open(pid.clone(), window, cx);
+                        })
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            on_menu(p_ctx.clone(), ev.position, window, cx);
                         })
                         .child(cell),
                 );
@@ -1788,21 +1810,27 @@ fn render_message_row(
     let theme = ctx.theme;
     let time_str = clock(m.created_time);
     let bg = if m.mine { theme.outgoing } else { theme.incoming };
-    let copy_text = copyable_text(m);
-    let can_copy = !copy_text.is_empty();
+    let is_bookmarked = ctx.bookmarked_ids.contains(&m.id);
+    let is_focused = ctx.focused_msg_id == Some(m.id.as_str());
     let content = render_bubble_content(m, ctx, cx);
+    let on_menu = ctx.callbacks.on_context_menu.clone();
+    let msg_for_menu = m.clone();
 
     let bubble: AnyElement = if is_standalone_surface(m) {
-        let mut el = div().id(format!("bubble-{}", m.id)).min_w_0();
-        if can_copy {
-            let on_copy = ctx.callbacks.on_copy.clone();
-            let text_to_copy = copy_text.clone();
-            el = el.on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
-                on_copy("คัดลอกข้อความแล้ว".into(), window, cx);
-            });
-        }
-        el.child(content).into_any_element()
+        div()
+            .id(format!("bubble-{}", m.id))
+            .min_w_0()
+            .when(is_focused, |el| {
+                el.rounded(px(10.0))
+                    .border_2()
+                    .border_color(theme.line_green)
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_menu(msg_for_menu.clone(), ev.position, window, cx);
+            })
+            .child(content)
+            .into_any_element()
     } else {
         let mut el = div()
             .id(format!("bubble-{}", m.id))
@@ -1811,7 +1839,10 @@ fn render_message_row(
             .px(px(13.0))
             .py(px(7.0))
             .rounded(px(16.5))
-            .bg(bg);
+            .bg(bg)
+            .when(is_focused, |el| {
+                el.border_2().border_color(theme.line_green)
+            });
 
         if run_start {
             if m.mine {
@@ -1821,16 +1852,38 @@ fn render_message_row(
             }
         }
 
-        if can_copy {
-            let on_copy = ctx.callbacks.on_copy.clone();
-            let text_to_copy = copy_text.clone();
-            el = el.on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
-                on_copy("คัดลอกข้อความแล้ว".into(), window, cx);
-            });
-        }
+        el = el.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_menu(msg_for_menu.clone(), ev.position, window, cx);
+        });
 
         el.child(content).into_any_element()
+    };
+
+    let reaction_el = render_reaction_badge(
+        &m.id,
+        &m.reactions,
+        ctx.my_mid,
+        ctx.name_for,
+        ctx.open_reactions_msg_id == Some(m.id.as_str()),
+        theme,
+        ctx.callbacks.on_toggle_reactions.clone(),
+        cx,
+    );
+
+    let bubble_stack: AnyElement = if let Some(rx_el) = reaction_el {
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(px(2.0))
+            .when(m.mine, |el| el.items_end())
+            .when(!m.mine, |el| el.items_start())
+            .child(bubble)
+            .child(rx_el)
+            .into_any_element()
+    } else {
+        bubble
     };
 
     // Read mark & timestamp column beside the bubble.
@@ -1851,12 +1904,34 @@ fn render_message_row(
     {
         meta = meta.child(read_el);
     }
-    meta = meta.child(
+    let mut time_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(3.0));
+    if is_bookmarked && m.mine {
+        time_row = time_row.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(theme.bookmark)
+                .child("★"),
+        );
+    }
+    time_row = time_row.child(
         div()
             .text_size(px(11.0))
             .text_color(theme.secondary)
             .child(time_str),
     );
+    if is_bookmarked && !m.mine {
+        time_row = time_row.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(theme.bookmark)
+                .child("★"),
+        );
+    }
+    meta = meta.child(time_row);
 
     let top_pad = if run_start { 14.0 } else { 6.0 };
 
@@ -1872,7 +1947,7 @@ fn render_message_row(
             .items_end()
             .gap(px(6.0))
             .child(meta)
-            .child(bubble)
+            .child(bubble_stack)
             .into_any_element()
     } else {
         let sender_id = m.sender_id.as_deref().unwrap_or("");
@@ -1907,7 +1982,7 @@ fn render_message_row(
                 .items_end()
                 .gap(px(6.0))
                 .min_w_0()
-                .child(bubble)
+                .child(bubble_stack)
                 .child(meta),
         );
 

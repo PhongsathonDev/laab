@@ -16,6 +16,10 @@ use laab_core::service::{ChatList, FolderAction, LaabService};
 use crate::components::avatar::{AvatarProps, render_avatar};
 #[cfg(test)]
 use crate::components::avatar::{color_for as avatar_color, initial_for as avatar_initial};
+use crate::components::context_menu::{
+    ContextMenuItem, ContextMenuState, MenuAction, render_context_menu,
+};
+use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 use crate::util::time::list_label;
 use crate::views::rail::unread_badge_label;
@@ -345,6 +349,7 @@ pub type SelectChatCallback = Rc<dyn Fn(Chat, &mut Window, &mut gpui::App)>;
 /// Stateful virtualized chat list pane.
 pub struct ChatListView {
     service: LaabService,
+    bridge: TokioBridge,
     my_mid: Option<String>,
     pub list: Option<ChatList>,
     pub filter: ChatFilter,
@@ -353,6 +358,7 @@ pub struct ChatListView {
     pub collapsed_folders: HashSet<String>,
     pub selected_chat_id: Option<String>,
     pub folder_dialog: Option<FolderDialogState>,
+    pub context_menu: Option<ContextMenuState>,
     pub error: Option<String>,
     cached_rows: Vec<ListRow>,
     cached_pinned: HashSet<String>,
@@ -365,11 +371,13 @@ pub struct ChatListView {
 impl ChatListView {
     pub fn new(
         service: LaabService,
+        bridge: TokioBridge,
         my_mid: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self {
             service,
+            bridge,
             my_mid,
             list: None,
             filter: ChatFilter::All,
@@ -378,6 +386,7 @@ impl ChatListView {
             collapsed_folders: HashSet::new(),
             selected_chat_id: None,
             folder_dialog: None,
+            context_menu: None,
             error: None,
             cached_rows: Vec::new(),
             cached_pinned: HashSet::new(),
@@ -392,6 +401,257 @@ impl ChatListView {
 
     pub fn set_on_select(&mut self, cb: SelectChatCallback) {
         self.on_select = Some(cb);
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+        }
+    }
+
+    fn open_chat_context_menu(
+        &mut self,
+        chat: &Chat,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        let mut items: Vec<ContextMenuItem> = Vec::new();
+
+        let pinned = self.cached_pinned.contains(&chat.id);
+        let pin_label = if pinned {
+            "เลิกปักหมุด"
+        } else {
+            "ปักหมุด"
+        };
+        {
+            let w = weak.clone();
+            let cid = chat.id.clone();
+            items.push(ContextMenuItem::action(
+                pin_label,
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.set_pinned(&cid, "main", !pinned, cx);
+                    });
+                }),
+            ));
+        }
+
+        let muted = chat.muted;
+        let mute_label = if muted {
+            "เปิดแจ้งเตือน"
+        } else {
+            "ปิดแจ้งเตือน"
+        };
+        {
+            let w = weak.clone();
+            let cid = chat.id.clone();
+            items.push(ContextMenuItem::action(
+                mute_label,
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.set_muted(&cid, !muted, cx);
+                    });
+                }),
+            ));
+        }
+
+        if looks_unread(chat) {
+            let w = weak.clone();
+            let cid = chat.id.clone();
+            items.push(ContextMenuItem::action(
+                "อ่านทั้งหมด",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.mark_chat_read(&cid, cx);
+                    });
+                }),
+            ));
+        } else {
+            let w = weak.clone();
+            let cid = chat.id.clone();
+            items.push(ContextMenuItem::action(
+                "ทำเครื่องหมายว่ายังไม่ได้อ่าน",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.mark_chat_unread(&cid, cx);
+                    });
+                }),
+            ));
+        }
+
+        items.push(ContextMenuItem::Separator);
+        items.push(ContextMenuItem::header("ย้ายไปยังโฟลเดอร์"));
+
+        let current_folder = self.list.as_ref().and_then(|l| folder_of(l).get(&chat.id).cloned());
+        if let Some(list) = &self.list {
+            let folders: Vec<(String, String, bool)> = list
+                .workspaces
+                .iter()
+                .filter(|w| w.id != "main")
+                .map(|w| {
+                    let inside = list
+                        .pins
+                        .get(&w.id)
+                        .is_some_and(|ids| ids.contains(&chat.id));
+                    (w.id.clone(), folder_name(w, list), inside)
+                })
+                .collect();
+            for (fid, fname, inside) in folders {
+                let w = weak.clone();
+                let cid = chat.id.clone();
+                items.push(ContextMenuItem::checkbox(
+                    fname,
+                    inside,
+                    Rc::new(move |_, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.set_pinned(&cid, &fid, !inside, cx);
+                        });
+                    }),
+                ));
+            }
+            if let Some(cf) = &current_folder
+                && let Some(folder) = list.workspaces.iter().find(|w| &w.id == cf)
+            {
+                let label = format!("นำออกจาก {}", folder_name(folder, list));
+                let w = weak.clone();
+                let cid = chat.id.clone();
+                let from_id = cf.clone();
+                items.push(ContextMenuItem::action(
+                    label,
+                    Rc::new(move |_, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.leave_folder(&cid, &from_id, cx);
+                        });
+                    }),
+                ));
+            }
+        }
+        {
+            let w = weak.clone();
+            items.push(ContextMenuItem::action(
+                "สร้างโฟลเดอร์แชท…",
+                Rc::new(move |window, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.open_create_folder_dialog(window, cx);
+                    });
+                }),
+            ));
+        }
+
+        items.push(ContextMenuItem::Separator);
+        {
+            let w = weak.clone();
+            let cid = chat.id.clone();
+            items.push(ContextMenuItem::danger(
+                "ซ่อน",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.hide_chat(&cid, cx);
+                    });
+                }),
+            ));
+        }
+
+        self.context_menu = Some(ContextMenuState::new(position, items));
+        cx.notify();
+    }
+
+    fn set_pinned(
+        &mut self,
+        chat_id: &str,
+        workspace_id: &str,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.service.clone();
+        let bridge = self.bridge.clone();
+        let cid = chat_id.to_string();
+        let wid = workspace_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = bridge
+                .spawn(async move { service.pin_chat(&cid, &wid, pinned).await })
+                .await;
+            if let Ok(Err(err)) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.error = Some(format!("ปักหมุดไม่สำเร็จ: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_muted(&mut self, chat_id: &str, muted: bool, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let bridge = self.bridge.clone();
+        let cid = chat_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = bridge
+                .spawn(async move { service.mute_chat(&cid, muted).await })
+                .await;
+            if let Ok(Err(err)) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.error = Some(format!("ตั้งค่าการแจ้งเตือนไม่สำเร็จ: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn mark_chat_read(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let bridge = self.bridge.clone();
+        let cid = chat_id.to_string();
+        cx.spawn(async move |_this, _cx| {
+            let _ = bridge
+                .spawn(async move { service.mark_read(&cid, false).await })
+                .await;
+        })
+        .detach();
+    }
+
+    fn mark_chat_unread(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if let Ok(_) = self.service.state.store().set_marked_unread(chat_id, true) {
+            self.service.state.chats_changed();
+        }
+        let _ = cx;
+    }
+
+    fn leave_folder(&mut self, chat_id: &str, from_id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = self.service.manage_folder(FolderAction::MoveChat {
+            chat_id: chat_id.to_string(),
+            from: Some(from_id.to_string()),
+            to: None,
+        }) {
+            self.error = Some(format!("ย้ายออกจากโฟลเดอร์ไม่สำเร็จ: {err}"));
+            cx.notify();
+        }
+    }
+
+    fn hide_chat(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if self.service.state.demo {
+            let _ = self.service.state.store().hide_chat(chat_id);
+            self.service.state.chats_changed();
+            return;
+        }
+        let state = self.service.state.clone();
+        let bridge = self.bridge.clone();
+        let cid = chat_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = bridge
+                .spawn(async move { laab_core::actions::hide_chat(&state, &cid).await })
+                .await;
+            if let Ok(Err(err)) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.error = Some(format!("ซ่อนแชทไม่สำเร็จ: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_my_mid(&mut self, mid: Option<String>) {
@@ -1322,6 +1582,7 @@ impl ChatListView {
         };
 
         let chat_clone = chat.clone();
+        let chat_ctx = chat.clone();
 
         div()
             .id(("chat-row", ix))
@@ -1348,6 +1609,10 @@ impl ChatListView {
                     cb(chat_clone.clone(), window, cx);
                 }
                 cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_chat_context_menu(&chat_ctx, ev.position, cx);
             }))
             .child(avatar)
             .child(
@@ -1584,7 +1849,12 @@ impl ChatListView {
     }
 
     /// Renders the chat list column with the active [`Theme`].
-    pub fn render_themed(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_themed(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let row_count = self.cached_rows.len();
         let empty_text = if !self.query.trim().is_empty() {
             "ไม่พบแชทที่ตรงกับคำค้นหา"
@@ -1693,6 +1963,22 @@ impl ChatListView {
 
         if let Some(dialog) = self.render_folder_dialog(theme, cx) {
             root = root.child(dialog);
+        }
+
+        if let Some(menu) = &self.context_menu {
+            let weak = cx.entity().downgrade();
+            let on_dismiss: MenuAction = Rc::new(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.close_context_menu(cx);
+                });
+            });
+            root = root.child(render_context_menu(
+                "chat-ctx-menu",
+                menu,
+                theme,
+                window.viewport_size(),
+                on_dismiss,
+            ));
         }
 
         root

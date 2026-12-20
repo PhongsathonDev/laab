@@ -4,25 +4,32 @@
 //! own new messages, pages older messages when scrolled to the top, and keeps
 //! read marks / group members updated via `CoreEvent`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FollowMode, InteractiveElement, IntoElement, ListAlignment,
-    ListState, ParentElement, StatefulInteractiveElement, Styled, div, list, px,
+    AnyElement, ClipboardItem, Context, EventEmitter, FollowMode, InteractiveElement,
+    IntoElement, ListAlignment, ListState, ParentElement, Pixels, Point,
+    StatefulInteractiveElement, Styled, Window, div, list, px,
 };
 use laab_core::model::{Chat, ChatMember, Message};
 use laab_core::service::LaabService;
 
 use crate::components::audio_player::{self, AudioToggleCallback};
+use crate::components::context_menu::{
+    ContextMenuItem, ContextMenuState, MenuAction, render_context_menu,
+};
 use crate::components::flex_card::FlexActionCallback;
+use crate::components::reactions::{my_reaction, render_reaction_picker};
 use crate::components::rich_text::{MentionCallback, TextSpanAction};
 use crate::runtime::TokioBridge;
 use crate::theme::Theme;
+use crate::views::bookmarks::bookmark_snippet;
 use crate::views::message_row::{
-    FileOpenCallback, RowCallbacks, RowRenderContext, StringCallback, TimelineRow, build_rows,
-    open_local_path, render_timeline_row, reveal_in_explorer,
+    FileOpenCallback, MessageMenuCallback, RowCallbacks, RowRenderContext, StringCallback,
+    TimelineRow, build_rows, copyable_text, open_local_path, render_timeline_row,
+    reveal_in_explorer,
 };
 
 /// Initial message limit loaded per chat.
@@ -37,6 +44,25 @@ enum OlderState {
     End,
 }
 
+/// Events emitted by [`TimelineView`] up to [`crate::views::chat_view::ChatView`].
+#[derive(Debug, Clone)]
+pub enum TimelineEvent {
+    Reply {
+        message: Message,
+        sender_name: String,
+    },
+    Forward(Message),
+    Notice(String),
+    AnnouncementsChanged,
+}
+
+#[derive(Debug, Clone)]
+struct ReactionPickerState {
+    message_id: String,
+    position: Point<Pixels>,
+    current: Option<String>,
+}
+
 /// Virtualized timeline view for a single active chat.
 pub struct TimelineView {
     service: LaabService,
@@ -49,15 +75,22 @@ pub struct TimelineView {
     members: Vec<ChatMember>,
     people: HashMap<String, (String, Option<String>)>,
     chat_names: HashMap<String, String>,
+    bookmarked_ids: HashSet<String>,
     rows: Vec<TimelineRow>,
     limit: usize,
     older_state: OlderState,
     unread_from: Option<String>,
     open_readers_msg_id: Option<String>,
+    open_reactions_msg_id: Option<String>,
+    focused_msg_id: Option<String>,
+    context_menu: Option<ContextMenuState>,
+    reaction_picker: Option<ReactionPickerState>,
     away_from_bottom: bool,
     list_state: ListState,
     on_notice: StringCallback,
 }
+
+impl EventEmitter<TimelineEvent> for TimelineView {}
 
 impl TimelineView {
     pub fn new(
@@ -100,11 +133,16 @@ impl TimelineView {
             members: Vec::new(),
             people: HashMap::new(),
             chat_names: HashMap::new(),
+            bookmarked_ids: HashSet::new(),
             rows: Vec::new(),
             limit: DEFAULT_MESSAGE_LIMIT,
             older_state: OlderState::Idle,
             unread_from: None,
             open_readers_msg_id: None,
+            open_reactions_msg_id: None,
+            focused_msg_id: None,
+            context_menu: None,
+            reaction_picker: None,
             away_from_bottom: false,
             list_state,
             on_notice,
@@ -152,22 +190,400 @@ impl TimelineView {
         self.older_state = OlderState::Idle;
         self.unread_from = None;
         self.open_readers_msg_id = None;
+        self.open_reactions_msg_id = None;
+        self.focused_msg_id = None;
+        self.context_menu = None;
+        self.reaction_picker = None;
         self.away_from_bottom = false;
         self.members.clear();
         self.reads.clear();
         self.messages.clear();
+        self.bookmarked_ids.clear();
         self.rows.clear();
 
         if self.chat.is_some() {
             self.refresh_people();
             self.load_members_local();
             self.load_reads_local();
+            self.load_bookmarks_local();
             self.load_messages_local(true);
             self.ensure_members_loaded(cx);
         } else {
             self.list_state.reset(0);
         }
         cx.notify();
+    }
+
+    /// Reloads bookmarked message IDs for the active chat.
+    pub fn reload_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.load_bookmarks_local();
+        cx.notify();
+    }
+
+    fn load_bookmarks_local(&mut self) {
+        let Some(chat_id) = self.active_chat_id() else {
+            self.bookmarked_ids.clear();
+            return;
+        };
+        self.bookmarked_ids = self
+            .service
+            .bookmarks(Some(chat_id))
+            .map(|list| list.into_iter().map(|b| b.message_id).collect())
+            .unwrap_or_default();
+    }
+
+    /// Scrolls to and highlights a specific message inside the active chat.
+    pub fn focus_message(&mut self, msg_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self.rows.iter().position(|row| match row {
+            TimelineRow::Message { message, .. } => message.id == msg_id,
+            TimelineRow::PhotoGroup { photos, .. } => photos.iter().any(|p| p.id == msg_id),
+            _ => false,
+        }) else {
+            return false;
+        };
+        self.focused_msg_id = Some(msg_id.to_string());
+        self.list_state.scroll_to_reveal_item(ix);
+        cx.notify();
+        true
+    }
+
+    pub fn resolve_name(&self, mid: &str) -> String {
+        if mid == self.my_mid || mid == "me" {
+            return self.my_name.clone();
+        }
+        if let Some(m) = self.members.iter().find(|m| m.mid == mid)
+            && !m.name.is_empty()
+        {
+            return m.name.clone();
+        }
+        if let Some((name, _)) = self.people.get(mid)
+            && !name.is_empty()
+        {
+            return name.clone();
+        }
+        if let Some(name) = self.chat_names.get(mid)
+            && !name.is_empty()
+        {
+            return name.clone();
+        }
+        "สมาชิก".into()
+    }
+
+    fn open_message_menu(&mut self, msg: Message, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.reaction_picker = None;
+        let weak = cx.entity().downgrade();
+        let mut items: Vec<ContextMenuItem> = Vec::new();
+        let copy_text = copyable_text(&msg);
+        let can_copy = !copy_text.is_empty();
+        let is_bookmarked = self.bookmarked_ids.contains(&msg.id);
+        let is_group = self.is_group();
+        let can_save = matches!(
+            msg.content_type.as_str(),
+            "IMAGE" | "VIDEO" | "FILE" | "AUDIO"
+        );
+        let can_unsend = msg.mine && msg.unsent == 0;
+
+        // Reply
+        {
+            let w = weak.clone();
+            let m = msg.clone();
+            items.push(ContextMenuItem::action(
+                "ตอบกลับ",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        let sender = if m.mine {
+                            this.my_name.clone()
+                        } else {
+                            m.sender_id
+                                .as_deref()
+                                .map(|id| this.resolve_name(id))
+                                .unwrap_or_else(|| "สมาชิก".into())
+                        };
+                        cx.emit(TimelineEvent::Reply {
+                            message: m.clone(),
+                            sender_name: sender,
+                        });
+                    });
+                }),
+            ));
+        }
+
+        // Copy text
+        if can_copy {
+            let w = weak.clone();
+            let text = copy_text.clone();
+            items.push(ContextMenuItem::action(
+                "คัดลอกข้อความ",
+                Rc::new(move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    let _ = w.update(cx, |_, cx| {
+                        cx.emit(TimelineEvent::Notice("คัดลอกข้อความแล้ว".into()));
+                    });
+                }),
+            ));
+        }
+
+        // Reactions
+        {
+            let w = weak.clone();
+            let msg_id = msg.id.clone();
+            let current = my_reaction(&msg.reactions, &self.my_mid).map(str::to_string);
+            items.push(ContextMenuItem::action(
+                "รีแอคชัน",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.reaction_picker = Some(ReactionPickerState {
+                            message_id: msg_id.clone(),
+                            position,
+                            current: current.clone(),
+                        });
+                        cx.notify();
+                    });
+                }),
+            ));
+        }
+
+        // Forward
+        {
+            let w = weak.clone();
+            let m = msg.clone();
+            items.push(ContextMenuItem::action(
+                "ส่งต่อ",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |_, cx| {
+                        cx.emit(TimelineEvent::Forward(m.clone()));
+                    });
+                }),
+            ));
+        }
+
+        // Bookmark
+        {
+            let w = weak.clone();
+            let m = msg.clone();
+            let label = if is_bookmarked {
+                "ลบบุ๊กมาร์ก"
+            } else {
+                "บุ๊กมาร์ก"
+            };
+            items.push(ContextMenuItem::action(
+                label,
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.toggle_bookmark(&m, !is_bookmarked, cx);
+                    });
+                }),
+            ));
+        }
+
+        // Announce (groups only, text messages)
+        if is_group && msg.content_type == "NONE" && !msg.text.trim().is_empty() && msg.unsent == 0 {
+            let w = weak.clone();
+            let m = msg.clone();
+            items.push(ContextMenuItem::action(
+                "ประกาศ",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.announce_message(&m, cx);
+                    });
+                }),
+            ));
+        }
+
+        // Save file as...
+        if can_save {
+            let w = weak.clone();
+            let m = msg.clone();
+            items.push(ContextMenuItem::action(
+                "บันทึกไฟล์เป็น…",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.save_file_as(m.clone(), cx);
+                    });
+                }),
+            ));
+        }
+
+        // Unsend
+        if can_unsend {
+            items.push(ContextMenuItem::Separator);
+            let w = weak;
+            let msg_id = msg.id.clone();
+            items.push(ContextMenuItem::danger(
+                "ยกเลิกข้อความ",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.unsend_message(&msg_id, cx);
+                    });
+                }),
+            ));
+        }
+
+        self.context_menu = Some(ContextMenuState::new(position, items));
+        cx.notify();
+    }
+
+    fn react_to_message(
+        &mut self,
+        msg_id: &str,
+        reaction: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else {
+            return;
+        };
+        let service = self.service.clone();
+        let bridge = self.bridge.clone();
+        let mid = msg_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = bridge
+                .spawn(async move {
+                    service.react(&chat_id, &mid, reaction.as_deref()).await
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                .and_then(|r| r);
+            if let Err(err) = res {
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(TimelineEvent::Notice(err.to_string()));
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_bookmark(&mut self, msg: &Message, bookmarked: bool, cx: &mut Context<Self>) {
+        let snippet = bookmark_snippet(msg);
+        match self
+            .service
+            .toggle_bookmark(&msg.chat_id, &msg.id, &snippet, bookmarked)
+        {
+            Ok(_) => {
+                self.load_bookmarks_local();
+                cx.emit(TimelineEvent::Notice(if bookmarked {
+                    "เพิ่มบุ๊กมาร์กแล้ว".into()
+                } else {
+                    "ลบบุ๊กมาร์กแล้ว".into()
+                }));
+                cx.notify();
+            }
+            Err(err) => {
+                cx.emit(TimelineEvent::Notice(format!("บันทึกบุ๊กมาร์กไม่สำเร็จ: {err}")));
+            }
+        }
+    }
+
+    fn unsend_message(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let bridge = self.bridge.clone();
+        let mid = msg_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = bridge
+                .spawn(async move { service.unsend(&mid).await })
+                .await
+                .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                .and_then(|r| r);
+            let _ = this.update(cx, |_, cx| match res {
+                Ok(()) => cx.emit(TimelineEvent::Notice("ยกเลิกข้อความแล้ว".into())),
+                Err(err) => cx.emit(TimelineEvent::Notice(err.to_string())),
+            });
+        })
+        .detach();
+    }
+
+    fn announce_message(&mut self, msg: &Message, cx: &mut Context<Self>) {
+        if self.service.state.demo {
+            cx.emit(TimelineEvent::Notice(
+                "โหมด Demo ยังไม่รองรับการสร้างประกาศใหม่".into(),
+            ));
+            return;
+        }
+        let state = self.service.state.clone();
+        let bridge = self.bridge.clone();
+        let chat_id = msg.chat_id.clone();
+        let msg_id = msg.id.clone();
+        let text = msg.text.clone();
+        cx.spawn(async move |this, cx| {
+            let res = bridge
+                .spawn(async move {
+                    laab_core::actions::announce(&state, &chat_id, &msg_id, &text).await
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                .and_then(|r| r);
+            let _ = this.update(cx, |_, cx| match res {
+                Ok(()) => {
+                    cx.emit(TimelineEvent::AnnouncementsChanged);
+                    cx.emit(TimelineEvent::Notice("เพิ่มประกาศแล้ว".into()));
+                }
+                Err(err) => cx.emit(TimelineEvent::Notice(format!("เพิ่มประกาศไม่สำเร็จ: {err}"))),
+            });
+        })
+        .detach();
+    }
+
+    fn save_file_as(&mut self, msg: Message, cx: &mut Context<Self>) {
+        let default_name = msg
+            .file_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| match msg.content_type.as_str() {
+                "IMAGE" => format!("{}.jpg", msg.id),
+                "VIDEO" => format!("{}.mp4", msg.id),
+                "AUDIO" => format!("{}.m4a", msg.id),
+                _ => format!("file-{}", msg.id),
+            });
+        let Some(dest) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+
+        let local_existing = msg
+            .file_path
+            .as_deref()
+            .filter(|p| Path::new(p).exists())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                msg.image_path
+                    .as_deref()
+                    .filter(|p| Path::new(p).exists())
+                    .map(std::path::PathBuf::from)
+            });
+
+        if let Some(src) = local_existing {
+            match std::fs::copy(&src, &dest) {
+                Ok(_) => cx.emit(TimelineEvent::Notice("บันทึกไฟล์แล้ว".into())),
+                Err(err) => cx.emit(TimelineEvent::Notice(format!("บันทึกไฟล์ไม่สำเร็จ: {err}"))),
+            }
+            return;
+        }
+
+        if self.service.state.demo {
+            cx.emit(TimelineEvent::Notice("ไฟล์นี้เป็นข้อมูลจำลองในโหมด Demo".into()));
+            return;
+        }
+
+        let service = self.service.clone();
+        let bridge = self.bridge.clone();
+        let msg_id = msg.id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = bridge
+                .spawn(async move {
+                    let bytes = service.load_media_bytes(&msg_id, false).await?;
+                    std::fs::write(&dest, bytes)?;
+                    anyhow::Ok(())
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                .and_then(|r| r);
+            let _ = this.update(cx, |_, cx| match res {
+                Ok(()) => cx.emit(TimelineEvent::Notice("บันทึกไฟล์แล้ว".into())),
+                Err(err) => cx.emit(TimelineEvent::Notice(format!("บันทึกไฟล์ไม่สำเร็จ: {err}"))),
+            });
+        })
+        .detach();
     }
 
     /// Updates the unread divider anchor after `open_chat()` resolves.
@@ -426,7 +842,12 @@ impl TimelineView {
         map
     }
 
-    pub fn render_themed(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_themed(
+        &mut self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.rows.is_empty() {
             return div()
                 .flex_1()
@@ -444,6 +865,9 @@ impl TimelineView {
         let rows = Rc::new(self.rows.clone());
         let is_group = self.is_group();
         let open_readers = self.open_readers_msg_id.clone();
+        let open_reactions = self.open_reactions_msg_id.clone();
+        let focused_msg_id = self.focused_msg_id.clone();
+        let bookmarked_ids = Rc::new(self.bookmarked_ids.clone());
         let name_map = Rc::new(self.build_name_resolver_map());
         let my_mid = self.my_mid.clone();
         let my_name = self.my_name.clone();
@@ -467,6 +891,25 @@ impl TimelineView {
                         this.open_readers_msg_id = Some(msg_id);
                     }
                     cx.notify();
+                });
+            });
+        let weak_reactions = weak.clone();
+        let on_toggle_reactions: StringCallback =
+            Rc::new(move |msg_id, _window, cx| {
+                let _ = weak_reactions.update(cx, |this, cx| {
+                    if this.open_reactions_msg_id.as_deref() == Some(msg_id.as_str()) {
+                        this.open_reactions_msg_id = None;
+                    } else {
+                        this.open_reactions_msg_id = Some(msg_id);
+                    }
+                    cx.notify();
+                });
+            });
+        let weak_menu = weak.clone();
+        let on_context_menu: MessageMenuCallback =
+            Rc::new(move |msg, pos, _window, cx| {
+                let _ = weak_menu.update(cx, |this, cx| {
+                    this.open_message_menu(msg, pos, cx);
                 });
             });
 
@@ -629,6 +1072,8 @@ impl TimelineView {
             on_copy,
             on_mention,
             on_toggle_readers,
+            on_toggle_reactions,
+            on_context_menu,
             on_open_viewer,
             on_open_file,
             on_audio_toggle,
@@ -663,11 +1108,15 @@ impl TimelineView {
             let find_message = |id: &str| msg_lookup.get(id).cloned();
             let ctx = RowRenderContext {
                 theme,
+                my_mid: &my_mid,
                 is_group,
                 demo: is_demo,
                 bridge: Some(&bridge_for_rows),
                 media_dir: Some(&media_dir),
+                bookmarked_ids: &bookmarked_ids,
                 open_readers_msg_id: open_readers.as_deref(),
+                open_reactions_msg_id: open_reactions.as_deref(),
+                focused_msg_id: focused_msg_id.as_deref(),
                 name_for: &name_for,
                 find_message: &find_message,
                 callbacks: &callbacks,
@@ -742,6 +1191,47 @@ impl TimelineView {
                     })
                     .child("↓"),
             );
+        }
+
+        if let Some(menu) = &self.context_menu {
+            let weak = cx.entity().downgrade();
+            let on_dismiss: MenuAction = Rc::new(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                });
+            });
+            container = container.child(render_context_menu(
+                "msg-ctx-menu",
+                menu,
+                theme,
+                window.viewport_size(),
+                on_dismiss,
+            ));
+        }
+
+        if let Some(picker) = &self.reaction_picker {
+            let weak_pick = cx.entity().downgrade();
+            let msg_id = picker.message_id.clone();
+            let weak_dismiss = cx.entity().downgrade();
+            container = container.child(render_reaction_picker(
+                picker.position,
+                picker.current.as_deref(),
+                theme,
+                window.viewport_size(),
+                Rc::new(move |picked, _, cx| {
+                    let _ = weak_pick.update(cx, |this, cx| {
+                        this.react_to_message(&msg_id, picked, cx);
+                    });
+                }),
+                Rc::new(move |_, cx| {
+                    let _ = weak_dismiss.update(cx, |this, cx| {
+                        this.reaction_picker = None;
+                        cx.notify();
+                    });
+                }),
+                cx,
+            ));
         }
 
         container.into_any_element()
