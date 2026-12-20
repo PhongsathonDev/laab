@@ -96,6 +96,14 @@ impl ChatView {
             let b = bridge.clone();
             cx.new(|cx| RichMenuView::new(s, b, cx))
         };
+        // Observe inline child entities that do not implement `Render`: calling
+        // `cx.notify()` on them after async loads (e.g. rich menu or sticker
+        // packs) will not repaint `ChatView` unless observed.
+        cx.observe(&rich_menu, |_, _, cx| cx.notify()).detach();
+        cx.observe(&timeline, |_, _, cx| cx.notify()).detach();
+        cx.observe(&composer, |_, _, cx| cx.notify()).detach();
+        cx.observe(&sticker_panel, |_, _, cx| cx.notify()).detach();
+        cx.observe(&in_chat_search, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&rich_menu, |_, _, event: &RichMenuEvent, cx| match event {
             RichMenuEvent::Notice(msg) => cx.emit(ChatViewEvent::Notice(msg.clone())),
         })

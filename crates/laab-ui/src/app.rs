@@ -317,6 +317,17 @@ impl LaabApp {
             })
         };
 
+        // Observe inline child entities so async loads and internal state
+        // updates repaint the root window without requiring a user click.
+        cx.observe(&login_view, |_, _, cx| cx.notify()).detach();
+        cx.observe(&chat_view, |_, _, cx| cx.notify()).detach();
+        cx.observe(&forward_sheet, |_, _, cx| cx.notify()).detach();
+        cx.observe(&profile_sheet, |_, _, cx| cx.notify()).detach();
+        cx.observe(&group_sheet, |_, _, cx| cx.notify()).detach();
+        cx.observe(&search_palette, |_, _, cx| cx.notify()).detach();
+        cx.observe(&bookmarks_view, |_, _, cx| cx.notify()).detach();
+        cx.observe(&chat_list_view, |_, _, cx| cx.notify()).detach();
+
         // Forward core events onto the GPUI foreground executor.
         let bridge_clone = bridge.clone();
         cx.spawn(async move |_, cx| {
