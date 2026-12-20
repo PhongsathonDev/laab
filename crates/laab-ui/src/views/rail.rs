@@ -328,6 +328,7 @@ pub fn render_rail_menu(
     session: &Session,
     cache_bytes: Option<u64>,
     close_to_tray: bool,
+    ready_update_version: Option<&str>,
     theme: Theme,
     cx: &mut Context<LaabApp>,
 ) -> impl IntoElement {
@@ -454,6 +455,43 @@ pub fn render_rail_menu(
     );
 
     menu = menu.child(div().h(px(1.0)).my(px(4.0)).bg(theme.separator));
+
+    if let Some(version) = ready_update_version {
+        menu = menu.child(
+            div()
+                .id("rail-menu-install-update")
+                .mx(px(6.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.line_green)
+                .hover(|h| h.bg(theme.menu_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.install_update_and_restart(cx);
+                }))
+                .child(format!("ติดตั้ง LAAB {version} และเริ่มใหม่")),
+        );
+    } else {
+        menu = menu.child(
+            div()
+                .id("rail-menu-check-update")
+                .mx(px(6.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_size(px(13.0))
+                .text_color(theme.menu_text)
+                .hover(|h| h.bg(theme.menu_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.check_for_updates(cx);
+                }))
+                .child("ตรวจหาอัปเดต"),
+        );
+    }
 
     if signed_in {
         menu = menu.child(

@@ -9,6 +9,7 @@ pub mod demo;
 pub mod emoji;
 pub mod events;
 pub mod keychain;
+pub mod liff;
 pub mod line;
 pub mod logfile;
 pub mod mcp;
@@ -28,6 +29,7 @@ pub mod session;
 pub mod state;
 pub mod stickers;
 pub mod store;
+pub mod updater;
 pub mod usage;
 pub mod vault;
 

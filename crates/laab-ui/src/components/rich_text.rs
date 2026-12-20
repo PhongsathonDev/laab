@@ -378,7 +378,7 @@ pub fn render_rich_text_with_search(
             };
             match action {
                 TextSpanAction::Url(url) => {
-                    cx.open_url(url);
+                    crate::liff_window::open_url(url, None, cx);
                 }
                 TextSpanAction::Mention { .. } => {
                     if let Some(cb) = &on_mention {

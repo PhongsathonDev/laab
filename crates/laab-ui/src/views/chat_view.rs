@@ -784,7 +784,7 @@ impl ChatView {
                                     cx.notify();
                                 });
                             } else {
-                                cx.open_url(&link);
+                                crate::liff_window::open_url(&link, None, cx);
                             }
                         }
                     })

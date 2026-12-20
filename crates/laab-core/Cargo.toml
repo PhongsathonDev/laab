@@ -17,8 +17,10 @@ hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 line-rs = { git = "https://github.com/softnetics/line-rs", rev = "884203cb747193d83b476460a7a3a5e611f197bb" }
 mime_guess = "2"
+minisign-verify = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }
 rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

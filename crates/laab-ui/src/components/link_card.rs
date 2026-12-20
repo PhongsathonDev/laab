@@ -321,7 +321,7 @@ pub fn render_link_card(
         .flex_col()
         .hover(|s| s.opacity(0.9))
         .on_click(move |_, _window, cx| {
-            cx.open_url(&url);
+            crate::liff_window::open_url(&url, None, cx);
         });
 
     if let Some(img_url) = preview.image.as_deref()

@@ -848,7 +848,7 @@ fn render_bubble_content(
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
                         if open_url.starts_with("http") {
-                            cx.open_url(&open_url);
+                            crate::liff_window::open_url(&open_url, None, cx);
                         } else {
                             on_copy("ไม่มีลิงก์ปลายทาง".into(), window, cx);
                         }
@@ -1218,7 +1218,7 @@ fn render_location_card(m: &Message, text_color: gpui::Hsla, theme: Theme) -> An
 
     if let Some(url) = maps_url {
         card = card.cursor_pointer().on_click(move |_, _window, cx| {
-            cx.open_url(&url);
+            crate::liff_window::open_url(&url, None, cx);
         });
     }
     card.into_any_element()

@@ -1083,7 +1083,7 @@ impl TimelineView {
             match action.kind.as_str() {
                 "uri" => {
                     if let Some(uri) = &action.uri {
-                        cx.open_url(uri);
+                        crate::liff_window::open_url(uri, None, cx);
                     }
                 }
                 "clipboard" => {

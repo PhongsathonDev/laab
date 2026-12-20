@@ -253,7 +253,7 @@ impl RichMenuView {
             _ => {
                 self.open = false;
                 if let Some(uri) = action.uri {
-                    cx.open_url(&uri);
+                    crate::liff_window::open_url(&uri, None, cx);
                     cx.emit(RichMenuEvent::Notice(format!("เปิดลิงก์: {uri}")));
                 } else {
                     cx.emit(RichMenuEvent::Notice(format!(

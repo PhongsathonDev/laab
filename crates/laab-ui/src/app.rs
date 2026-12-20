@@ -53,6 +53,8 @@ pub struct LaabApp {
     pub selected_chat_id: Option<String>,
     selected_chat: Option<Chat>,
     pub close_to_tray: bool,
+    pub ready_update: Option<laab_core::updater::DownloadedUpdate>,
+    pub checking_update: bool,
     quitting: bool,
     main_hwnd: Option<isize>,
     last_saved_window: Option<SavedWindowState>,
@@ -336,6 +338,8 @@ impl LaabApp {
             selected_chat_id: None,
             selected_chat: None,
             close_to_tray,
+            ready_update: None,
+            checking_update: false,
             quitting: false,
             main_hwnd,
             last_saved_window: saved_window,
@@ -762,6 +766,116 @@ impl LaabApp {
         cx.quit();
     }
 
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.rail_menu_open = false;
+        if self.ready_update.is_some() {
+            if let Some(u) = &self.ready_update {
+                self.status_notice = Some(format!("LAAB {} พร้อมติดตั้งแล้ว", u.version));
+            }
+            cx.notify();
+            return;
+        }
+        if self.checking_update {
+            return;
+        }
+        if cfg!(debug_assertions) && !self.demo {
+            self.status_notice = Some("รุ่นพัฒนาไม่ตรวจหาอัปเดต".into());
+            cx.notify();
+            return;
+        }
+        self.checking_update = true;
+        self.status_notice = Some("กำลังตรวจหาอัปเดต…".into());
+        cx.notify();
+
+        let bridge = self.bridge.clone();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        cx.spawn(async move |this, cx| {
+            let check_res = bridge
+                .spawn({
+                    let current = current.clone();
+                    async move {
+                        laab_core::updater::check_for_update(
+                            &current,
+                            laab_core::updater::UPDATE_ENDPOINT,
+                        )
+                        .await
+                    }
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                .and_then(|r| r);
+
+            let info = match check_res {
+                Ok(Some(info)) => info,
+                Ok(None) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.checking_update = false;
+                        app.status_notice =
+                            Some(format!("LAAB {current} เป็นเวอร์ชันล่าสุดแล้ว"));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.checking_update = false;
+                        app.status_notice = Some(format!("ตรวจหาอัปเดตไม่ได้: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let version = info.version.clone();
+            let _ = this.update(cx, |app, cx| {
+                app.status_notice = Some(format!("กำลังดาวน์โหลด LAAB {version}…"));
+                cx.notify();
+            });
+
+            let dl_res = bridge
+                .spawn(async move {
+                    laab_core::updater::download_and_verify(
+                        &info,
+                        laab_core::updater::UPDATE_PUBKEY,
+                    )
+                    .await
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                .and_then(|r| r);
+
+            let _ = this.update(cx, |app, cx| {
+                app.checking_update = false;
+                match dl_res {
+                    Ok(downloaded) => {
+                        app.status_notice =
+                            Some(format!("LAAB {} พร้อมติดตั้งแล้ว", downloaded.version));
+                        app.ready_update = Some(downloaded);
+                    }
+                    Err(err) => {
+                        app.status_notice = Some(format!("ดาวน์โหลดอัปเดตไม่สำเร็จ: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_update_and_restart(&mut self, cx: &mut Context<Self>) {
+        self.rail_menu_open = false;
+        let Some(update) = self.ready_update.clone() else {
+            return;
+        };
+        match laab_core::updater::apply_update_and_spawn(&update) {
+            Ok(()) => self.request_quit(cx),
+            Err(err) => {
+                self.status_notice = Some(format!("ติดตั้งอัปเดตไม่สำเร็จ: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
         self.rail_menu_open = false;
         self.status_notice = Some("กำลังล้าง cache…".into());
@@ -940,6 +1054,7 @@ impl LaabApp {
                 &self.session,
                 self.cache_bytes,
                 self.close_to_tray,
+                self.ready_update.as_ref().map(|u| u.version.as_str()),
                 theme,
                 cx,
             ));

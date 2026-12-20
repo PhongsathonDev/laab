@@ -8,6 +8,7 @@
 mod app;
 mod components;
 mod image_cache;
+mod liff_window;
 mod runtime;
 mod theme;
 mod util;
@@ -32,6 +33,10 @@ fn main() -> Result<()> {
     if args.get(1).map(String::as_str) == Some("mcp") {
         std::process::exit(laab_core::mcp_bridge::run(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("liff-window") {
+        std::process::exit(liff_window::run_subprocess());
+    }
+    laab_core::updater::cleanup_old_exe();
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
@@ -84,6 +89,7 @@ fn main() -> Result<()> {
     gpui_platform::application().run(move |cx| {
         app::init(cx);
         image_cache::init(service.clone(), bridge.clone(), cx);
+        liff_window::init(service.clone(), bridge.clone(), cx);
 
         let initial_bounds = win_os::initial_window_bounds(
             saved_window.as_ref(),
