@@ -1,5 +1,10 @@
 //! Native Windows entry point for LAAB (GPUI).
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod app;
 mod components;
 mod image_cache;
