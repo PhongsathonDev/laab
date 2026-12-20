@@ -7,11 +7,10 @@ mod runtime;
 mod theme;
 mod util;
 mod views;
+mod win_os;
 
 use anyhow::Result;
-use gpui::{
-    AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui::{AppContext, TitlebarOptions, WindowOptions, px, size};
 use laab_core::service::LaabService;
 use tracing_subscriber::EnvFilter;
 
@@ -27,7 +26,27 @@ fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
-    let demo = is_demo_mode(std::env::args(), std::env::var("LAAB_DEMO").ok().as_deref());
+    let args: Vec<String> = std::env::args().collect();
+    let demo = is_demo_mode(
+        args.iter().cloned(),
+        std::env::var("LAAB_DEMO").ok().as_deref(),
+    );
+    let initial_deep_link = win_os::extract_deep_link_arg(args.iter().cloned());
+
+    // Prevent launching two instances; forward any `laab://` URI to the running one.
+    let Some(_instance_guard) =
+        win_os::acquire_single_instance(demo, initial_deep_link.as_deref())
+    else {
+        tracing::info!("another LAAB instance is already running; exiting");
+        return Ok(());
+    };
+
+    if !demo
+        && let Err(err) = win_os::register_deep_link_protocol()
+    {
+        tracing::warn!("failed to register laab:// protocol: {err:#}");
+    }
+
     tracing::info!(demo, "starting LAAB Windows UI (GPUI)");
 
     let bridge = TokioBridge::new()?;
@@ -40,13 +59,28 @@ fn main() -> Result<()> {
         laab_core::crash::install(&service.state.paths.root);
     }
 
+    let (saved_window, close_to_tray) = {
+        let store = service.state.store();
+        (
+            win_os::load_window_state(&store),
+            win_os::load_close_to_tray(&store),
+        )
+    };
+
     gpui_platform::application().run(move |cx| {
         app::init(cx);
         image_cache::init(service.clone(), bridge.clone(), cx);
 
-        let bounds = Bounds::centered(None, size(px(INITIAL_WIDTH), px(INITIAL_HEIGHT)), cx);
+        let initial_bounds = win_os::initial_window_bounds(
+            saved_window.as_ref(),
+            INITIAL_WIDTH,
+            INITIAL_HEIGHT,
+            MIN_WIDTH,
+            MIN_HEIGHT,
+            cx,
+        );
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(initial_bounds),
             window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
             titlebar: Some(TitlebarOptions {
                 title: Some("ลาบ — LINE สำหรับ Windows".into()),
@@ -57,8 +91,32 @@ fn main() -> Result<()> {
 
         let service = service.clone();
         let bridge = bridge.clone();
+        let initial_deep_link = initial_deep_link.clone();
         let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| LaabApp::new(service, bridge, demo, window, cx))
+            let main_hwnd = win_os::hwnd_from_window(window);
+            let entity = cx.new(|cx| {
+                LaabApp::new(
+                    service,
+                    bridge,
+                    demo,
+                    close_to_tray,
+                    main_hwnd,
+                    saved_window,
+                    initial_deep_link,
+                    window,
+                    cx,
+                )
+            });
+
+            // Intercept close (`×`) button to hide to System Tray when enabled.
+            let weak_close = entity.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                weak_close
+                    .update(cx, |app, cx| app.handle_window_should_close(window, cx))
+                    .unwrap_or(true)
+            });
+
+            entity
         });
 
         cx.spawn(async move |cx| {

@@ -303,6 +303,7 @@ pub fn render_rail(
 pub fn render_rail_menu(
     session: &Session,
     cache_bytes: Option<u64>,
+    close_to_tray: bool,
     theme: Theme,
     cx: &mut Context<LaabApp>,
 ) -> impl IntoElement {
@@ -397,6 +398,37 @@ pub fn render_rail_menu(
             ),
     );
 
+    menu = menu.child(
+        div()
+            .id("rail-menu-close-to-tray")
+            .mx(px(6.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(13.0))
+            .text_color(theme.menu_text)
+            .hover(|h| h.bg(theme.menu_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_close_to_tray(cx);
+            }))
+            .child("ซ่อนลง Tray เมื่อกดปิด")
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if close_to_tray {
+                        theme.line_green
+                    } else {
+                        theme.secondary
+                    })
+                    .child(if close_to_tray { "✓" } else { "" }),
+            ),
+    );
+
     menu = menu.child(div().h(px(1.0)).my(px(4.0)).bg(theme.separator));
 
     if signed_in {
@@ -430,8 +462,7 @@ pub fn render_rail_menu(
             .text_color(theme.menu_text)
             .hover(|h| h.bg(theme.menu_hover))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.close_rail_menu(cx);
-                cx.quit();
+                this.request_quit(cx);
             }))
             .child("ออก"),
     );

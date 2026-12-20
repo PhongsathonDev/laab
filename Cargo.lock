@@ -3300,14 +3300,19 @@ dependencies = [
  "lru",
  "open",
  "qrcode",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "rodio",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
+ "url",
+ "windows 0.62.2",
 ]
 
 [[package]]

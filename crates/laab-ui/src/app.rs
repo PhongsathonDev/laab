@@ -23,6 +23,11 @@ use crate::views::message_row::{StringCallback, UnitCallback};
 use crate::views::profile_sheet::{ProfileSheetEvent, ProfileSheetView, ProfileTarget};
 use crate::views::rail::{RailPage, render_rail, render_rail_menu, unread_badge_count};
 use crate::views::search_palette::{SearchPaletteEvent, SearchPaletteView};
+use crate::win_os::{
+    self, DeepLink, SavedWindowState, WinOsCommand, WinOsHandle, hide_window, is_window_visible,
+    parse_deep_link, save_close_to_tray, save_window_state, saved_state_from_gpui,
+    show_and_focus_window,
+};
 
 /// Default chat list column width, matching `MainLayout.tsx`.
 pub const DEFAULT_LIST_WIDTH: f32 = 320.0;
@@ -47,6 +52,12 @@ pub struct LaabApp {
     pub last_event: Option<String>,
     pub selected_chat_id: Option<String>,
     selected_chat: Option<Chat>,
+    pub close_to_tray: bool,
+    quitting: bool,
+    main_hwnd: Option<isize>,
+    last_saved_window: Option<SavedWindowState>,
+    pending_deep_link: Option<DeepLink>,
+    win_os: Option<WinOsHandle>,
     login_view: Entity<LoginView>,
     chat_list_view: Entity<ChatListView>,
     bookmarks_view: Entity<BookmarksView>,
@@ -58,10 +69,15 @@ pub struct LaabApp {
 }
 
 impl LaabApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         service: LaabService,
         bridge: TokioBridge,
         demo: bool,
+        close_to_tray: bool,
+        main_hwnd: Option<isize>,
+        saved_window: Option<SavedWindowState>,
+        initial_deep_link: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -70,10 +86,34 @@ impl LaabApp {
         })
         .detach();
 
+        cx.observe_window_bounds(window, |app, window, _cx| {
+            app.persist_window_bounds(window);
+        })
+        .detach();
+
         let session = service.session();
         let total_unread = Self::compute_total_unread(&service);
         let rx = service.subscribe_events();
         let weak = cx.entity().downgrade();
+
+        let (win_os, mut win_os_rx) =
+            WinOsHandle::start(demo, main_hwnd.unwrap_or(0), total_unread);
+        let weak_os = weak.clone();
+        cx.spawn(async move |_, cx| {
+            while let Some(cmd) = win_os_rx.recv().await {
+                let alive = weak_os
+                    .update(cx, |app, cx| {
+                        app.handle_win_os_command(cmd, cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let pending_deep_link = initial_deep_link.as_deref().and_then(parse_deep_link);
 
         let login_view = {
             let s = service.clone();
@@ -292,6 +332,12 @@ impl LaabApp {
             last_event: None,
             selected_chat_id: None,
             selected_chat: None,
+            close_to_tray,
+            quitting: false,
+            main_hwnd,
+            last_saved_window: saved_window,
+            pending_deep_link,
+            win_os: Some(win_os),
             login_view,
             chat_list_view,
             bookmarks_view,
@@ -430,12 +476,16 @@ impl LaabApp {
                     }
                 });
                 if became_authed {
-                    self.total_unread = Self::compute_total_unread(&self.service);
+                    self.set_total_unread(Self::compute_total_unread(&self.service));
+                    if let Some(link) = self.pending_deep_link.take() {
+                        laab_core::usage::hit(laab_core::usage::Action::OpenedDeepLink);
+                        self.open_chat_by_id(&link.chat_id, link.message_id.as_deref(), true, cx);
+                    }
                 }
             }
             CoreEvent::ChatsChanged => {
                 self.last_event = Some("ChatsChanged".into());
-                self.total_unread = Self::compute_total_unread(&self.service);
+                self.set_total_unread(Self::compute_total_unread(&self.service));
                 let updated_selected = self.chat_list_view.update(cx, |view, cx| {
                     view.reload(cx);
                     view.selected_chat()
@@ -588,11 +638,103 @@ impl LaabApp {
                     Ok(()) => Some("รีเฟรชแชทแล้ว".into()),
                     Err(err) => Some(format!("รีเฟรชไม่สำเร็จ: {err}")),
                 };
-                app.total_unread = Self::compute_total_unread(&app.service);
+                app.set_total_unread(Self::compute_total_unread(&app.service));
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn set_total_unread(&mut self, unread: i64) {
+        self.total_unread = unread;
+        if let Some(win_os) = &self.win_os {
+            win_os.set_unread(unread);
+        }
+    }
+
+    pub fn persist_window_bounds(&mut self, window: &Window) {
+        let Some(next) = saved_state_from_gpui(window.window_bounds()) else {
+            return;
+        };
+        if self.last_saved_window.as_ref() == Some(&next) {
+            return;
+        }
+        let store = self.service.state.store();
+        save_window_state(&store, &next);
+        self.last_saved_window = Some(next);
+    }
+
+    pub fn handle_window_should_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.persist_window_bounds(window);
+        if self.quitting || !self.close_to_tray {
+            if let Some(mut win_os) = self.win_os.take() {
+                win_os.shutdown();
+            }
+            laab_core::cache::clear_open_copies();
+            return true;
+        }
+        if let Some(hwnd) = self.main_hwnd {
+            hide_window(hwnd);
+            self.on_window_active_changed(false, cx);
+            return false;
+        }
+        true
+    }
+
+    pub fn handle_win_os_command(&mut self, cmd: WinOsCommand, cx: &mut Context<Self>) {
+        match cmd {
+            WinOsCommand::Show => {
+                if let Some(hwnd) = self.main_hwnd {
+                    show_and_focus_window(hwnd);
+                }
+                self.on_window_active_changed(true, cx);
+            }
+            WinOsCommand::ToggleShowHide => {
+                if let Some(hwnd) = self.main_hwnd {
+                    if is_window_visible(hwnd) {
+                        hide_window(hwnd);
+                        self.on_window_active_changed(false, cx);
+                    } else {
+                        show_and_focus_window(hwnd);
+                        self.on_window_active_changed(true, cx);
+                    }
+                }
+            }
+            WinOsCommand::OpenDeepLink(raw) => {
+                if let Some(hwnd) = self.main_hwnd {
+                    show_and_focus_window(hwnd);
+                }
+                if let Some(link) = win_os::parse_deep_link(&raw) {
+                    laab_core::usage::hit(laab_core::usage::Action::OpenedDeepLink);
+                    if is_authenticated_state(&self.session.state) {
+                        self.open_chat_by_id(&link.chat_id, link.message_id.as_deref(), true, cx);
+                    } else {
+                        self.pending_deep_link = Some(link);
+                    }
+                }
+                self.on_window_active_changed(true, cx);
+            }
+            WinOsCommand::Quit => {
+                self.request_quit(cx);
+            }
+        }
+    }
+
+    pub fn toggle_close_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.close_to_tray = !self.close_to_tray;
+        let store = self.service.state.store();
+        save_close_to_tray(&store, self.close_to_tray);
+        cx.notify();
+    }
+
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        self.rail_menu_open = false;
+        self.quitting = true;
+        if let Some(mut win_os) = self.win_os.take() {
+            win_os.shutdown();
+        }
+        laab_core::cache::clear_open_copies();
+        cx.quit();
     }
 
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
@@ -772,6 +914,7 @@ impl LaabApp {
             workspace = workspace.child(render_rail_menu(
                 &self.session,
                 self.cache_bytes,
+                self.close_to_tray,
                 theme,
                 cx,
             ));
