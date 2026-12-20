@@ -2513,6 +2513,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::reversed_empty_ranges)]
     fn reversed_utf16_ranges_and_selection_flip_stay_consistent() {
         let mut buf = TextBuffer::new();
         buf.set_content("ทดสอบ Thai 123");
