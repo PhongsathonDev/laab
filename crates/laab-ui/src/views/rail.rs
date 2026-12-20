@@ -96,7 +96,7 @@ pub fn render_rail(
         .unwrap_or(("", "ลาบ"));
     let mode_icon = match theme.mode {
         ThemeMode::Light => "☾",
-        ThemeMode::Dark => "☀",
+        ThemeMode::Dark => "☼",
     };
 
     let mut rail = div()
@@ -163,7 +163,11 @@ pub fn render_rail(
         })
         .when_else(
             active_page == RailPage::Chats,
-            |s| s.bg(theme.subtle_accent()),
+            |s| {
+                s.bg(theme.subtle_accent()).when(theme.mode == ThemeMode::Light, |s| {
+                    s.border_1().border_color(theme.separator)
+                })
+            },
             |s| s.hover(|h| h.bg(theme.subtle_accent()).text_color(theme.rail_icon_active)),
         )
         .on_click(cx.listener(|this, _, _, cx| {

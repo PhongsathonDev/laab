@@ -26,7 +26,7 @@ use crate::views::search_palette::{SearchPaletteEvent, SearchPaletteView};
 use crate::win_os::{
     self, DeepLink, SavedWindowState, WinOsCommand, WinOsHandle, hide_window, is_window_visible,
     parse_deep_link, save_close_to_tray, save_window_state, saved_state_from_gpui,
-    show_and_focus_window,
+    set_window_dark_mode, show_and_focus_window,
 };
 
 /// Default chat list column width, matching `MainLayout.tsx`.
@@ -334,6 +334,10 @@ impl LaabApp {
             }
         });
 
+        if let Some(hwnd) = main_hwnd {
+            set_window_dark_mode(hwnd, true);
+        }
+
         Self {
             service,
             bridge,
@@ -552,6 +556,9 @@ impl LaabApp {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.toggled();
+        if let Some(hwnd) = self.main_hwnd {
+            set_window_dark_mode(hwnd, self.theme_mode == ThemeMode::Dark);
+        }
         cx.notify();
     }
 
@@ -1133,6 +1140,7 @@ impl Render for LaabApp {
                         move |_, cx| {
                             let _ = weak_app.update(cx, |app, cx| app.toggle_theme(cx));
                         },
+                        window,
                         cx,
                     )
                     .into_any_element()

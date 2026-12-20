@@ -624,6 +624,46 @@ mod imp {
         unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
     }
 
+    pub fn set_window_dark_mode(hwnd_isize: isize, dark: bool) {
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
+        if hwnd_isize == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_isize as *mut c_void);
+        let value: i32 = if dark { 1 } else { 0 };
+        unsafe {
+            let hr = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&value as *const i32).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            if hr.is_err() {
+                // Older Windows 10 builds (1809/1903/1909) use attribute 19.
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(19),
+                    (&value as *const i32).cast::<c_void>(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
     struct TrayContext {
         tx: mpsc::UnboundedSender<WinOsCommand>,
         main_hwnd: HWND,
@@ -1070,6 +1110,7 @@ mod imp {
     pub fn is_window_visible(_hwnd_isize: isize) -> bool {
         true
     }
+    pub fn set_window_dark_mode(_hwnd_isize: isize, _dark: bool) {}
 
     pub struct WinOsHandle;
 
@@ -1090,7 +1131,7 @@ mod imp {
 
 pub use imp::{
     WinOsHandle, acquire_single_instance, hide_window, is_window_visible,
-    register_deep_link_protocol, show_and_focus_window,
+    register_deep_link_protocol, set_window_dark_mode, show_and_focus_window,
 };
 
 #[cfg(test)]
