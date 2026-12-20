@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, EventEmitter, Focusable, FontWeight,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement,
     RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, hsla,
     img, prelude::FluentBuilder, px, rgb,
@@ -427,6 +427,7 @@ pub struct ComposerView {
     members: Option<Vec<ChatMember>>,
     members_loading: bool,
     input: Entity<TextInput>,
+    focus_handle: FocusHandle,
     mentions: Vec<DraftMention>,
     pick_index: usize,
     dismissed_at: Option<String>,
@@ -441,6 +442,7 @@ pub struct ComposerView {
     failure: Option<SendFailure>,
     clear_input_on_next_frame: bool,
     restore_text: Option<String>,
+    pending_mention_pick: Option<ChatMember>,
 }
 
 impl EventEmitter<ComposerEvent> for ComposerView {}
@@ -464,16 +466,69 @@ impl ComposerView {
                 this.mentions = present_mentions(text.as_ref(), &this.mentions);
                 this.pick_index = 0;
                 let caret = inp.read(cx).cursor_offset();
-                if this.active_mention_query_with(text.as_ref(), caret).is_some() {
+                let query_open = this.active_mention_query_with(text.as_ref(), caret).is_some();
+                if query_open {
                     this.ensure_members_loaded(cx);
                 }
+                let ranges: Vec<std::ops::Range<usize>> = locate_mentions(text.as_ref(), &this.mentions)
+                    .into_iter()
+                    .map(|m| m.start..m.end)
+                    .collect();
+                inp.update(cx, |i, _| {
+                    i.set_intercept_arrows(query_open);
+                    i.set_mention_ranges(ranges);
+                });
                 cx.notify();
             }
+            TextInputEvent::ArrowDown => {
+                let (text, caret) = {
+                    let i = inp.read(cx);
+                    (i.text().to_string(), i.cursor_offset())
+                };
+                if let Some((q, _)) = this.active_mention_query_with(&text, caret) {
+                    let len = this.mention_candidates(&q).len();
+                    if len > 0 {
+                        this.pick_index = (this.pick_index + 1) % len;
+                        cx.notify();
+                    }
+                }
+            }
+            TextInputEvent::ArrowUp => {
+                let (text, caret) = {
+                    let i = inp.read(cx);
+                    (i.text().to_string(), i.cursor_offset())
+                };
+                if let Some((q, _)) = this.active_mention_query_with(&text, caret) {
+                    let len = this.mention_candidates(&q).len();
+                    if len > 0 {
+                        this.pick_index = (this.pick_index + len - 1) % len;
+                        cx.notify();
+                    }
+                }
+            }
             TextInputEvent::Submit(_) => {
+                let (text, caret) = {
+                    let i = inp.read(cx);
+                    (i.text().to_string(), i.cursor_offset())
+                };
+                if let Some((q, _)) = this.active_mention_query_with(&text, caret) {
+                    let candidates = this.mention_candidates(&q);
+                    if let Some(member) = candidates
+                        .get(this.pick_index)
+                        .or_else(|| candidates.first())
+                        .cloned()
+                    {
+                        this.pending_mention_pick = Some(member);
+                        cx.notify();
+                        return;
+                    }
+                }
                 this.send_current(false, cx);
             }
         })
         .detach();
+
+        let focus_handle = cx.focus_handle();
 
         Self {
             service,
@@ -484,6 +539,7 @@ impl ComposerView {
             members: None,
             members_loading: false,
             input,
+            focus_handle,
             mentions: Vec::new(),
             pick_index: 0,
             dismissed_at: None,
@@ -498,6 +554,7 @@ impl ComposerView {
             failure: None,
             clear_input_on_next_frame: false,
             restore_text: None,
+            pending_mention_pick: None,
         }
     }
 
@@ -662,16 +719,22 @@ impl ComposerView {
             let inp = self.input.read(cx);
             (inp.text().to_string(), inp.cursor_offset())
         };
-        let Some((next_text, _next_caret, next_mentions)) =
+        let Some((next_text, next_caret, next_mentions)) =
             insert_mention(&text, caret, member, &self.mentions)
         else {
             return;
         };
+        let ranges: Vec<std::ops::Range<usize>> = locate_mentions(&next_text, &next_mentions)
+            .into_iter()
+            .map(|m| m.start..m.end)
+            .collect();
         self.mentions = next_mentions;
         self.dismissed_at = None;
         self.pick_index = 0;
         self.input.update(cx, |inp, cx| {
-            inp.set_text(SharedString::from(next_text), window, cx);
+            inp.set_intercept_arrows(false);
+            inp.set_mention_ranges(ranges);
+            inp.set_text_and_cursor(SharedString::from(next_text), next_caret, window, cx);
             inp.focus(window, cx);
         });
         cx.notify();
@@ -1040,11 +1103,19 @@ impl ComposerView {
         let plain = !mods.control && !mods.alt && !mods.platform && !mods.shift;
         let alt_only = mods.alt && !mods.control && !mods.platform && !mods.shift;
 
-        let (text, caret, sel_empty) = {
+        let (text, caret, sel_empty, has_marked) = {
             let inp = self.input.read(cx);
             let sel = inp.selected_range();
-            (inp.text().to_string(), inp.cursor_offset(), sel.is_empty())
+            (
+                inp.text().to_string(),
+                inp.cursor_offset(),
+                sel.is_empty(),
+                inp.marked_range().is_some(),
+            )
         };
+        if has_marked {
+            return;
+        }
 
         let mention_state = self.active_mention_query_with(&text, caret);
         let candidates = mention_state
@@ -1142,6 +1213,9 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(member) = self.pending_mention_pick.take() {
+            self.pick_mention(&member, window, cx);
+        }
         if self.clear_input_on_next_frame {
             self.clear_input_on_next_frame = false;
             self.input.update(cx, |inp, cx| inp.clear(window, cx));
@@ -1167,6 +1241,7 @@ impl ComposerView {
 
         let mut root = div()
             .id("composer-root")
+            .track_focus(&self.focus_handle)
             .relative()
             .flex_shrink_0()
             .bg(theme.chat)
@@ -1214,13 +1289,18 @@ impl ComposerView {
             root = root.child(self.render_pending_images(theme, cx));
         }
 
-        // Input field
+        // Input field (rendered inline so `composer-root`'s `capture_key_down`
+        // intercepts Enter / Down / Up / Esc / Backspace ahead of TextInput).
         root = root.child(
             div()
                 .w_full()
                 .min_h(px(26.0))
                 .max_h(px(124.0))
-                .child(self.input.clone()),
+                .child(
+                    self.input.update(cx, |inp, cx| {
+                        inp.render_themed(theme, window, cx).into_any_element()
+                    }),
+                ),
         );
 
         // Bottom toolbar

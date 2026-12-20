@@ -411,6 +411,7 @@ impl ChatListView {
                     }
                     this.submit_folder_dialog(cx);
                 }
+                TextInputEvent::ArrowUp | TextInputEvent::ArrowDown => {}
             }
         })
         .detach();

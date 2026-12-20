@@ -109,6 +109,7 @@ impl LoginView {
             TextInputEvent::Submit(_) => {
                 this.submit_password(cx);
             }
+            TextInputEvent::ArrowUp | TextInputEvent::ArrowDown => {}
         })
         .detach();
 
@@ -122,6 +123,7 @@ impl LoginView {
             TextInputEvent::Submit(_) => {
                 this.submit_password(cx);
             }
+            TextInputEvent::ArrowUp | TextInputEvent::ArrowDown => {}
         })
         .detach();
 

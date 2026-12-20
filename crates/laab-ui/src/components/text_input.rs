@@ -144,6 +144,10 @@ pub enum TextInputEvent {
     Changed(SharedString),
     /// Emitted when Enter triggers submission.
     Submit(SharedString),
+    /// Emitted on Up arrow when `intercept_arrows` is enabled.
+    ArrowUp,
+    /// Emitted on Down arrow when `intercept_arrows` is enabled.
+    ArrowDown,
 }
 
 /// A logical line slice (excluding its trailing `'\n'`) inside a display string.
@@ -1027,6 +1031,8 @@ pub struct TextInput {
     min_lines: usize,
     max_lines: usize,
     submit_on_enter: bool,
+    intercept_arrows: bool,
+    mention_ranges: Vec<Range<usize>>,
     disabled: bool,
     chromeless: bool,
     is_selecting: bool,
@@ -1065,6 +1071,8 @@ impl TextInput {
             min_lines: 1,
             max_lines: 1,
             submit_on_enter: true,
+            intercept_arrows: false,
+            mention_ranges: Vec::new(),
             disabled: false,
             chromeless: false,
             is_selecting: false,
@@ -1104,6 +1112,35 @@ impl TextInput {
         }
         self.last_visual_lines = self.estimated_visual_lines();
         self
+    }
+
+    pub fn set_intercept_arrows(&mut self, intercept: bool) {
+        self.intercept_arrows = intercept;
+    }
+
+    pub fn set_mention_ranges(&mut self, ranges: Vec<Range<usize>>) {
+        self.mention_ranges = ranges;
+    }
+
+    pub fn set_text_and_cursor(
+        &mut self,
+        text: impl Into<SharedString>,
+        cursor_byte: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s: SharedString = text.into();
+        self.buffer.set_content(s.as_ref());
+        let clamped = TextBuffer::clamp_char_boundary(&self.buffer.content, cursor_byte);
+        self.buffer.selected_range = clamped..clamped;
+        self.buffer.selection_reversed = false;
+        self.preferred_x = None;
+        self.scroll_offset = Point::default();
+        self.last_layout = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.emit_changed(cx);
+        self.reset_blink(cx);
+        cx.notify();
     }
 
     pub fn with_submit_on_enter(mut self, submit_on_enter: bool) -> Self {
@@ -1416,6 +1453,10 @@ impl TextInput {
     }
 
     fn on_up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if self.intercept_arrows {
+            cx.emit(TextInputEvent::ArrowUp);
+            return;
+        }
         if !self.buffer.multiline {
             self.move_to(0, window, cx);
             return;
@@ -1428,6 +1469,10 @@ impl TextInput {
     }
 
     fn on_down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        if self.intercept_arrows {
+            cx.emit(TextInputEvent::ArrowDown);
+            return;
+        }
         if !self.buffer.multiline {
             self.move_to(self.buffer.content.len(), window, cx);
             return;
@@ -1572,6 +1617,17 @@ impl TextInput {
     fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.disabled {
             return;
+        }
+        if self.buffer.selected_range.is_empty() {
+            let caret = self.buffer.cursor_offset();
+            if let Some(hit) = self
+                .mention_ranges
+                .iter()
+                .find(|r| r.end == caret && r.start < r.end && r.end <= self.buffer.content.len())
+                .cloned()
+            {
+                self.buffer.select_range(hit);
+            }
         }
         if self.buffer.backspace() {
             self.preferred_x = None;
