@@ -221,14 +221,23 @@ impl RichMenuView {
                 if let Some(text) = action.text {
                     let service = self.service.clone();
                     let bridge = self.bridge.clone();
-                    cx.spawn(async move |_, _| {
+                    cx.spawn(async move |this, cx| {
                         let res = bridge
                             .spawn(async move {
-                                service.send_text(&chat_id, &text, vec![], None, None, false).await
+                                service
+                                    .send_text(&chat_id, &text, vec![], None, None, false)
+                                    .await
                             })
-                            .await;
+                            .await
+                            .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                            .and_then(|r| r);
                         if let Err(err) = res {
                             tracing::warn!("rich menu sendMessage failed: {err:#}");
+                            let _ = this.update(cx, |_, cx| {
+                                cx.emit(RichMenuEvent::Notice(format!(
+                                    "ส่งข้อความไม่สำเร็จ: {err}"
+                                )));
+                            });
                         }
                     })
                     .detach();
@@ -245,16 +254,46 @@ impl RichMenuView {
             "postback" => {
                 self.open = false;
                 let label = action.label.unwrap_or_else(|| "Postback".into());
-                cx.emit(RichMenuEvent::Notice(format!(
-                    "ส่งคำสั่งเมนู \"{label}\" แล้ว"
-                )));
+                if let Some(data) = action.data.filter(|d| !d.is_empty()) {
+                    let service = self.service.clone();
+                    let bridge = self.bridge.clone();
+                    cx.spawn(async move |this, cx| {
+                        let res = bridge
+                            .spawn(async move {
+                                service.send_postback(&chat_id, None, &data, None).await
+                            })
+                            .await
+                            .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                            .and_then(|r| r);
+                        let notice = match res {
+                            Ok(()) => format!("ส่งคำสั่งเมนู \"{label}\" แล้ว"),
+                            Err(err) => {
+                                tracing::warn!("rich menu postback failed: {err:#}");
+                                format!("ส่งคำสั่งเมนูไม่สำเร็จ: {err}")
+                            }
+                        };
+                        let _ = this.update(cx, |_, cx| {
+                            cx.emit(RichMenuEvent::Notice(notice));
+                        });
+                    })
+                    .detach();
+                } else {
+                    cx.emit(RichMenuEvent::Notice(format!(
+                        "ปุ่มเมนู \"{label}\" ไม่มีข้อมูลคำสั่ง"
+                    )));
+                }
                 cx.notify();
             }
             _ => {
                 self.open = false;
                 if let Some(uri) = action.uri {
-                    crate::liff_window::open_url(&uri, None, cx);
-                    cx.emit(RichMenuEvent::Notice(format!("เปิดลิงก์: {uri}")));
+                    if crate::liff_window::is_allowed_open_url(&uri) {
+                        crate::liff_window::open_url(&uri, Some(chat_id), cx);
+                        cx.emit(RichMenuEvent::Notice(format!("เปิดลิงก์: {uri}")));
+                    } else {
+                        tracing::warn!("rich menu blocked unsafe uri: {uri}");
+                        cx.emit(RichMenuEvent::Notice("ลิงก์นี้ไม่ปลอดภัยจึงไม่ได้เปิด".into()));
+                    }
                 } else {
                     cx.emit(RichMenuEvent::Notice(format!(
                         "ยังไม่รองรับปุ่มเมนูแบบ {}",
@@ -445,5 +484,13 @@ mod tests {
         let ratio = w / h;
         let expected = (2500.0 / 843.0) as f32;
         assert!((ratio - expected).abs() < 0.05);
+    }
+
+    #[test]
+    fn allowed_open_url_accepts_safe_and_liff_and_blocks_unsafe_schemes() {
+        assert!(crate::liff_window::is_allowed_open_url("https://example.com"));
+        assert!(crate::liff_window::is_allowed_open_url("line://app/123456-abc123"));
+        assert!(!crate::liff_window::is_allowed_open_url("javascript:alert(1)"));
+        assert!(!crate::liff_window::is_allowed_open_url("file:///C:/Windows/System32/calc.exe"));
     }
 }

@@ -286,6 +286,10 @@ pub fn stop(cx: &mut App) {
     }
 }
 
+fn is_active_loading(snap: &AudioSnapshot, msg_id: &str) -> bool {
+    snap.msg_id.as_deref() == Some(msg_id) && snap.status == AudioStatus::Loading
+}
+
 /// Toggles playback for `msg_id`, loading decrypted audio bytes on `bridge`
 /// when starting a new message.
 pub fn toggle(
@@ -332,6 +336,12 @@ pub fn toggle(
         };
         cx.update(|cx| {
             if !cx.has_global::<AudioPlayer>() {
+                return;
+            }
+            let still_loading = cx.update_global::<AudioPlayer, _>(|player, _| {
+                is_active_loading(&player.snapshot(), &msg_id)
+            });
+            if !still_loading {
                 return;
             }
             match result {
@@ -567,5 +577,18 @@ mod tests {
         assert_eq!(progress_ratio(500, Some(0)), 0.0);
         assert!((progress_ratio(500, Some(1000)) - 0.5).abs() < 1e-4);
         assert_eq!(progress_ratio(2500, Some(1000)), 1.0);
+    }
+
+    #[test]
+    fn ignores_stale_audio_load_completions() {
+        let mut snap = AudioSnapshot {
+            msg_id: Some("m2".into()),
+            status: AudioStatus::Loading,
+            ..AudioSnapshot::default()
+        };
+        assert!(!is_active_loading(&snap, "m1"));
+        assert!(is_active_loading(&snap, "m2"));
+        snap.status = AudioStatus::Paused;
+        assert!(!is_active_loading(&snap, "m2"));
     }
 }

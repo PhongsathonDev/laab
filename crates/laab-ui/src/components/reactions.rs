@@ -205,7 +205,13 @@ pub fn render_reaction_badge(
             }
         });
 
-        let mut rows = div().flex().flex_col().py(px(4.0)).max_h(px(220.0));
+        let mut rows = div()
+            .id(("reaction-popover-list", list.len()))
+            .flex()
+            .flex_col()
+            .py(px(4.0))
+            .max_h(px(220.0))
+            .overflow_y_scroll();
         for r in &people {
             let display_name = if r.user_id == me {
                 "คุณ".to_string()

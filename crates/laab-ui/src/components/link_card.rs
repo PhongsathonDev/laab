@@ -3,6 +3,7 @@
 //! `desktop/src/components/LinkCard.tsx`.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use gpui::{
@@ -78,11 +79,23 @@ pub fn fallback_preview(url: &str) -> LinkPreview {
     }
 }
 
+const MAX_OG_HEAD_BYTES: usize = 64 * 1024;
+const MAX_PREVIEW_BYTES: usize = 128 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Parses Open Graph (`og:title`, `og:description`, `og:image`) and `<title>`
 /// tags from an HTML document head.
 pub fn parse_og_meta(html: &str, url: &str) -> Option<LinkPreview> {
-    let head_end = html.len().min(64 * 1024);
-    let slice = &html[..head_end];
+    let slice = truncate_utf8(html, MAX_OG_HEAD_BYTES);
     let mut title = find_meta_content(slice, "og:title")
         .or_else(|| find_meta_content(slice, "twitter:title"))
         .or_else(|| find_title_tag(slice));
@@ -248,30 +261,152 @@ pub fn get_or_fetch(
     None
 }
 
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_this_network = o[0] == 0;
+    let is_reserved = o[0] >= 240;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_this_network
+        || is_reserved
+        || is_benchmark)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let s = ip.segments();
+    let is_ula = (s[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+    let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ula
+        || is_link_local
+        || is_documentation)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_blocked_hostname(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+}
+
+/// Validates that `raw` is an `http`/`https` URL that does not directly target
+/// a local/private/reserved host or IP address.
+fn validate_preview_url(raw: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    match parsed.host()? {
+        url::Host::Ipv4(v4) => is_public_ipv4(v4).then_some(parsed),
+        url::Host::Ipv6(v6) => is_public_ipv6(v6).then_some(parsed),
+        url::Host::Domain(domain) => (!is_blocked_hostname(domain)).then_some(parsed),
+    }
+}
+
+/// Resolves a validated preview URL to public socket addresses so callers can
+/// pin the resolved IPs in `reqwest` and prevent DNS rebinding.
+async fn resolve_public_addrs(parsed: &url::Url) -> Option<Vec<SocketAddr>> {
+    let port = parsed.port_or_known_default()?;
+    match parsed.host()? {
+        url::Host::Ipv4(v4) => is_public_ipv4(v4).then(|| vec![SocketAddr::new(IpAddr::V4(v4), port)]),
+        url::Host::Ipv6(v6) => is_public_ipv6(v6).then(|| vec![SocketAddr::new(IpAddr::V6(v6), port)]),
+        url::Host::Domain(domain) => {
+            if is_blocked_hostname(domain) {
+                return None;
+            }
+            let host = domain.to_string();
+            let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
+                (host.as_str(), port).to_socket_addrs().ok().map(Iterator::collect)
+            })
+            .await
+            .ok()??;
+            if addrs.is_empty() || !addrs.iter().all(|a| is_public_ip(a.ip())) {
+                return None;
+            }
+            Some(addrs)
+        }
+    }
+}
+
+/// Reads at most `limit` bytes from a streaming `reqwest::Response`.
+async fn read_body_limited(mut res: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(limit.min(8192));
+    while buf.len() < limit {
+        match res.chunk().await.ok()? {
+            Some(chunk) => {
+                let remaining = limit - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            None => break,
+        }
+    }
+    Some(buf)
+}
+
 async fn fetch_og_preview(url: &str) -> Option<LinkPreview> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) LAAB/0.1")
-        .build()
-        .ok()?;
-    let res = client.get(url).send().await.ok()?;
-    if !res.status().is_success() {
-        return None;
+    let mut current = validate_preview_url(url)?;
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let host = current.host_str()?.to_string();
+        let addrs = resolve_public_addrs(&current).await?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) LAAB/0.1");
+        if matches!(current.host(), Some(url::Host::Domain(_))) {
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+        let client = builder.build().ok()?;
+        let res = client.get(current.clone()).send().await.ok()?;
+
+        if res.status().is_redirection() {
+            let location = res.headers().get(reqwest::header::LOCATION)?.to_str().ok()?;
+            let next = current.join(location).ok()?;
+            current = validate_preview_url(next.as_str())?;
+            continue;
+        }
+        if !res.status().is_success() {
+            return None;
+        }
+        let content_type = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !content_type.contains("text/html") && !content_type.is_empty() {
+            return None;
+        }
+        let bytes = read_body_limited(res, MAX_PREVIEW_BYTES).await?;
+        let html = String::from_utf8_lossy(&bytes);
+        return parse_og_meta(&html, url);
     }
-    let content_type = res
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !content_type.contains("text/html") && !content_type.is_empty() {
-        return None;
-    }
-    let bytes = res.bytes().await.ok()?;
-    let limited = &bytes[..bytes.len().min(128 * 1024)];
-    let html = String::from_utf8_lossy(limited);
-    parse_og_meta(&html, url)
+
+    None
 }
 
 /// Renders a link preview card directly underneath a text message's body.
@@ -424,5 +559,84 @@ mod tests {
         let p = fallback_preview("https://docs.example.com/harvest-api");
         assert_eq!(p.domain.as_deref(), Some("docs.example.com"));
         assert_eq!(p.title.as_deref(), Some("harvest api"));
+    }
+
+    #[test]
+    fn parse_og_meta_handles_multibyte_utf8_across_64kb_boundary() {
+        let head = r#"<html><head><meta property="og:title" content="สวัสดี">"#;
+        let pad_target = MAX_OG_HEAD_BYTES - 1;
+        let mut html = String::from(head);
+        while html.len() < pad_target {
+            html.push('a');
+        }
+        // 'ก' is 3 UTF-8 bytes, so it straddles byte offset 65536.
+        assert_eq!(html.len(), pad_target);
+        html.push('ก');
+        html.push_str("</head></html>");
+        assert!(!html.is_char_boundary(MAX_OG_HEAD_BYTES));
+
+        let preview = parse_og_meta(&html, "https://example.com/th").unwrap();
+        assert_eq!(preview.title.as_deref(), Some("สวัสดี"));
+    }
+
+    #[test]
+    fn parse_og_meta_handles_emoji_across_64kb_boundary() {
+        let head = r#"<html><head><title>Emoji</title>"#;
+        let pad_target = MAX_OG_HEAD_BYTES - 2;
+        let mut html = String::from(head);
+        while html.len() < pad_target {
+            html.push('x');
+        }
+        // '😀' is 4 UTF-8 bytes, straddling byte offset 65536.
+        html.push('😀');
+        html.push_str("</head></html>");
+        assert!(!html.is_char_boundary(MAX_OG_HEAD_BYTES));
+
+        let preview = parse_og_meta(&html, "https://example.com/e").unwrap();
+        assert_eq!(preview.title.as_deref(), Some("Emoji"));
+    }
+
+    #[test]
+    fn validate_preview_url_blocks_ssrf_targets() {
+        for blocked in [
+            "file:///etc/passwd",
+            "ftp://example.com/a",
+            "http://127.0.0.1/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://localhost/admin",
+            "http://sub.localhost/",
+            "http://printer.local/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://224.0.0.1/",
+            "http://[::1]/",
+            "http://[::]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+        ] {
+            assert!(
+                validate_preview_url(blocked).is_none(),
+                "expected {blocked} to be blocked"
+            );
+        }
+
+        for allowed in [
+            "https://example.com/post",
+            "http://docs.example.org/guide",
+            "https://93.184.216.34/",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/",
+        ] {
+            assert!(
+                validate_preview_url(allowed).is_some(),
+                "expected {allowed} to be allowed"
+            );
+        }
     }
 }

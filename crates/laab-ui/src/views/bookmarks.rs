@@ -330,6 +330,13 @@ impl BookmarksView {
         cx.notify();
     }
 
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.bookmarks.clear();
+        self.chat_names.clear();
+        self.error = None;
+        cx.notify();
+    }
+
     fn reload_sync(&mut self) {
         if let Ok(list) = self.service.list_chats() {
             self.chat_names = list.chats.into_iter().map(|c| (c.id, c.name)).collect();
@@ -345,7 +352,7 @@ impl BookmarksView {
         }
     }
 
-    fn remove(&mut self, bookmark: &Bookmark, cx: &mut Context<Self>) {
+    fn remove(&mut self, bookmark: &Bookmark, cx: &mut Context<Self>) -> bool {
         if let Err(err) = self.service.toggle_bookmark(
             &bookmark.chat_id,
             &bookmark.message_id,
@@ -354,10 +361,11 @@ impl BookmarksView {
         ) {
             self.error = Some(format!("ลบบุ๊กมาร์กไม่สำเร็จ: {err}"));
             cx.notify();
-            return;
+            return false;
         }
         self.reload_sync();
         cx.notify();
+        true
     }
 
     pub fn render_themed(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -525,8 +533,9 @@ impl BookmarksView {
                                     cx.stop_propagation();
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.remove(&b_rm, cx);
-                                    if let Some(cb) = &on_notice {
+                                    if this.remove(&b_rm, cx)
+                                        && let Some(cb) = &on_notice
+                                    {
                                         cb("ลบบุ๊กมาร์กแล้ว".into(), window, cx);
                                     }
                                 }))

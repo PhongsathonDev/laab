@@ -241,6 +241,42 @@ pub enum StickerPanelEvent {
     Notice(String),
 }
 
+/// Returns whether the currently selected pack is the one being fetched.
+fn is_selected_pack_loading(loading_pack_id: Option<&str>, selected_pack_id: Option<&str>) -> bool {
+    matches!((loading_pack_id, selected_pack_id), (Some(l), Some(s)) if l == s)
+}
+
+/// Applies the result of a `fetch_pack_meta` request without clobbering
+/// another pack's active loading state or error message.
+fn apply_pack_meta_result(
+    packs: &mut [StickerPack],
+    selected_pack_id: Option<&str>,
+    loading_pack_id: &mut Option<String>,
+    pack_error: &mut Option<String>,
+    pack_id: &str,
+    result: anyhow::Result<StickerPack>,
+) {
+    if loading_pack_id.as_deref() == Some(pack_id) {
+        *loading_pack_id = None;
+    }
+    let is_selected = selected_pack_id == Some(pack_id);
+    match result {
+        Ok(loaded) => {
+            if let Some(slot) = packs.iter_mut().find(|p| p.id == pack_id) {
+                *slot = loaded;
+            }
+            if is_selected {
+                *pack_error = None;
+            }
+        }
+        Err(err) => {
+            if is_selected {
+                *pack_error = Some(err.to_string());
+            }
+        }
+    }
+}
+
 /// Interactive sticker & LINE emoji picker docked above the composer.
 pub struct StickerPanelView {
     service: LaabService,
@@ -249,7 +285,7 @@ pub struct StickerPanelView {
     mode: StickerPanelMode,
     packs: Vec<StickerPack>,
     selected_pack_id: Option<String>,
-    loading_pack: bool,
+    loading_pack_id: Option<String>,
     pack_error: Option<String>,
     sending_sticker: Option<String>,
     emoji_shelf: EmojiShelf,
@@ -269,7 +305,7 @@ impl StickerPanelView {
             mode: StickerPanelMode::Stickers,
             packs: Vec::new(),
             selected_pack_id: None,
-            loading_pack: false,
+            loading_pack_id: None,
             pack_error: None,
             sending_sticker: None,
             emoji_shelf: EmojiShelf::Pack,
@@ -362,7 +398,7 @@ impl StickerPanelView {
         };
         let fallback_name = pack.name.clone();
         let version = pack.version.clone().unwrap_or_else(|| "1".into());
-        self.loading_pack = true;
+        self.loading_pack_id = Some(pack_id.clone());
         self.pack_error = None;
         let bridge = self.bridge.clone();
         let pid = pack_id.clone();
@@ -384,23 +420,15 @@ impl StickerPanelView {
                 .and_then(|r| r);
 
             let _ = this.update(cx, |view, cx| {
-                if view.selected_pack_id.as_deref() == Some(pack_id.as_str()) {
-                    view.loading_pack = false;
-                    match result {
-                        Ok(loaded) => {
-                            if let Some(slot) =
-                                view.packs.iter_mut().find(|p| p.id == pack_id)
-                            {
-                                *slot = loaded;
-                            }
-                            view.pack_error = None;
-                        }
-                        Err(err) => {
-                            view.pack_error = Some(err.to_string());
-                        }
-                    }
-                    cx.notify();
-                }
+                apply_pack_meta_result(
+                    &mut view.packs,
+                    view.selected_pack_id.as_deref(),
+                    &mut view.loading_pack_id,
+                    &mut view.pack_error,
+                    &pack_id,
+                    result,
+                );
+                cx.notify();
             });
         })
         .detach();
@@ -455,28 +483,18 @@ impl StickerPanelView {
         if self.sending_emoji.is_some() {
             return;
         }
-        let name = basic_emoji_catalog()
-            .alt_texts
-            .get(&emoji_id)
-            .filter(|s| !s.is_empty())
-            .map(String::as_str)
-            .unwrap_or("emoji");
-        let text = format!("({name})");
 
         self.sending_emoji = Some(emoji_id.clone());
         cx.notify();
 
         let service = self.service.clone();
         let bridge = self.bridge.clone();
+        let send_emoji_id = emoji_id.clone();
 
         cx.spawn(async move |this, cx| {
             let send_service = service.clone();
             let result = bridge
-                .spawn(async move {
-                    send_service
-                        .send_text(&chat_id, &text, Vec::new(), None, None, false)
-                        .await
-                })
+                .spawn(async move { send_service.send_emoji(&chat_id, &send_emoji_id).await })
                 .await
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
@@ -658,7 +676,10 @@ impl StickerPanelView {
             .and_then(|id| self.packs.iter().find(|p| p.id == id))
             .cloned();
 
-        let content: AnyElement = if self.loading_pack {
+        let content: AnyElement = if is_selected_pack_loading(
+            self.loading_pack_id.as_deref(),
+            selected_id.as_deref(),
+        ) {
             div()
                 .flex_1()
                 .flex()
@@ -1008,5 +1029,84 @@ mod tests {
             emoji_cdn_url("670e0cce840a8236ddd4ee4c", "001"),
             "https://stickershop.line-scdn.net/sticonshop/v1/sticon/670e0cce840a8236ddd4ee4c/android/001.png"
         );
+    }
+
+    #[test]
+    fn switching_packs_during_fetch_never_sticks_loading_state() {
+        let mut packs = vec![
+            StickerPack {
+                id: "11537".into(),
+                name: "Old 11537".into(),
+                version: Some("1".into()),
+                recent: false,
+                stickers: vec![],
+            },
+            StickerPack {
+                id: "11538".into(),
+                name: "11538".into(),
+                version: Some("1".into()),
+                recent: false,
+                stickers: vec![],
+            },
+        ];
+        let mut loading_pack_id = Some("11537".to_string());
+        let mut pack_error = None;
+
+        // User switches to 11538 while 11537 is still loading.
+        let selected = Some("11538");
+        assert!(!is_selected_pack_loading(loading_pack_id.as_deref(), selected));
+        assert!(is_selected_pack_loading(loading_pack_id.as_deref(), Some("11537")));
+
+        // 11537 finishes in the background while 11538 is selected.
+        let loaded = StickerPack {
+            id: "11537".into(),
+            name: "Loaded 11537".into(),
+            version: Some("2".into()),
+            recent: false,
+            stickers: vec![Sticker {
+                sticker_id: "999".into(),
+                package_id: "11537".into(),
+                version: Some("2".into()),
+            }],
+        };
+        apply_pack_meta_result(
+            &mut packs,
+            selected,
+            &mut loading_pack_id,
+            &mut pack_error,
+            "11537",
+            Ok(loaded),
+        );
+
+        assert_eq!(loading_pack_id, None);
+        assert_eq!(packs[0].name, "Loaded 11537");
+        assert_eq!(packs[0].stickers.len(), 1);
+        assert_eq!(pack_error, None);
+        assert!(!is_selected_pack_loading(loading_pack_id.as_deref(), Some("11537")));
+    }
+
+    #[test]
+    fn stale_pack_fetch_does_not_clear_new_packs_loading_or_error() {
+        let mut packs = vec![StickerPack {
+            id: "11537".into(),
+            name: "Old 11537".into(),
+            version: Some("1".into()),
+            recent: false,
+            stickers: vec![],
+        }];
+        let mut loading_pack_id = Some("11538".to_string());
+        let mut pack_error = None;
+
+        apply_pack_meta_result(
+            &mut packs,
+            Some("11538"),
+            &mut loading_pack_id,
+            &mut pack_error,
+            "11537",
+            Err(anyhow::anyhow!("network timeout")),
+        );
+
+        assert_eq!(loading_pack_id.as_deref(), Some("11538"));
+        assert_eq!(pack_error, None);
     }
 }
