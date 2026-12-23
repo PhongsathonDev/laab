@@ -19,3 +19,4 @@ update=Updates
 report=Report a problem
 stats=Usage statistics
 sticker=Stickers
+openchat=OpenChat

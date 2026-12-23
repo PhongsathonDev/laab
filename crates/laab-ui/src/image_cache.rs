@@ -15,6 +15,9 @@ use crate::runtime::TokioBridge;
 
 /// Default memory cap for decoded GPU textures (~128 MB).
 pub const DEFAULT_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum long-edge pixels for chat bubble images (2× HiDPI for ~340–380px bubbles).
+/// Pre-downscaling with Catmull-Rom prevents jagged text under D3D11 bilinear sampling.
+pub const BUBBLE_MAX_DIM: u32 = 840;
 
 /// Cache key identifying a decoded image asset.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -22,6 +25,7 @@ pub const DEFAULT_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub enum ImageKey {
     Avatar(String),
     MediaThumb(String),
+    MediaBubble(String),
     MediaFull(String),
     Sticker(String),
     LocalFile(PathBuf),
@@ -73,9 +77,59 @@ pub fn decode_to_render_image(
     bytes: Vec<u8>,
     svg_renderer: &SvgRenderer,
 ) -> Result<Arc<RenderImage>> {
+    decode_to_render_image_max(bytes, svg_renderer, None)
+}
+
+/// Decodes raw image bytes, smoothly downscaling static raster images whose
+/// longest side exceeds `max_dim` (using Catmull-Rom) so text stays crisp on
+/// GPUI's single-pass D3D11 sampler without aliasing or excess VRAM use.
+pub fn decode_to_render_image_max(
+    bytes: Vec<u8>,
+    svg_renderer: &SvgRenderer,
+    max_dim: Option<u32>,
+) -> Result<Arc<RenderImage>> {
     let format =
         detect_image_format(&bytes).ok_or_else(|| anyhow!("unsupported or unrecognized image"))?;
+    if let Some(limit) = max_dim
+        && limit > 0
+        && !matches!(format, ImageFormat::Svg | ImageFormat::Gif)
+        && let Ok(img) = image::load_from_memory(&bytes)
+        && img.width().max(img.height()) > limit
+    {
+        let (rw, rh) = resized_dims(img.width(), img.height(), limit);
+        let resized = downscale_rgba_if_needed(img, limit);
+        let mut bgra = resized.into_raw();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let Some(bgra_buf) =
+            image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(rw, rh, bgra)
+        else {
+            return Image::from_bytes(format, bytes).to_image_data(svg_renderer.clone());
+        };
+        return Ok(Arc::new(RenderImage::new([image::Frame::new(bgra_buf)])));
+    }
     Image::from_bytes(format, bytes).to_image_data(svg_renderer.clone())
+}
+
+fn resized_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest == 0 || longest <= max_dim {
+        return (width.max(1), height.max(1));
+    }
+    let scale = max_dim as f64 / longest as f64;
+    let w = ((width as f64 * scale).round() as u32).max(1);
+    let h = ((height as f64 * scale).round() as u32).max(1);
+    (w, h)
+}
+
+fn downscale_rgba_if_needed(img: image::DynamicImage, max_dim: u32) -> image::RgbaImage {
+    let (w, h) = resized_dims(img.width(), img.height(), max_dim);
+    let rgba = img.to_rgba8();
+    if w == rgba.width() && h == rgba.height() {
+        return rgba;
+    }
+    image::imageops::resize(&rgba, w, h, image::imageops::FilterType::CatmullRom)
 }
 
 /// Global GPUI image cache with byte-budgeted LRU eviction and in-flight deduplication.
@@ -295,7 +349,7 @@ pub fn get_remote_url(url: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
 
 /// Loads the best preview image for a message:
 /// - For non-video messages with a local `image_path` (demo SVG or cached file), loads that file.
-/// - Otherwise requests `MediaThumb` (or `MediaFull` when `full` is `true`).
+/// - Otherwise prefers already-cached `MediaFull` over `MediaThumb` when `full` is `false`.
 pub fn get_message_image(msg: &Message, full: bool, cx: &mut App) -> Option<Arc<RenderImage>> {
     if msg.content_type != "VIDEO"
         && let Some(path) = msg.image_path.as_deref()
@@ -306,8 +360,42 @@ pub fn get_message_image(msg: &Message, full: bool, cx: &mut App) -> Option<Arc<
     if full {
         get_or_load(ImageKey::MediaFull(msg.id.clone()), cx)
     } else {
+        if cx.has_global::<ImageCache>()
+            && let Some(full_img) = cx.update_global::<ImageCache, _>(|cache, _| {
+                cache.get(&ImageKey::MediaFull(msg.id.clone()))
+            })
+        {
+            return Some(full_img);
+        }
         get_or_load(ImageKey::MediaThumb(msg.id.clone()), cx)
     }
+}
+
+/// Loads a crisp, Catmull-Rom downscaled full image for chat bubbles (max
+/// [`BUBBLE_MAX_DIM`] px long edge). If the crisp image is still downloading,
+/// falls back to an already-cached `MediaThumb` (without kicking off a blurry
+/// low-res download unnecessarily).
+pub fn get_message_bubble_image(msg: &Message, cx: &mut App) -> Option<Arc<RenderImage>> {
+    if msg.content_type != "VIDEO"
+        && let Some(path) = msg.image_path.as_deref()
+        && !path.is_empty()
+    {
+        return get_local_file(Path::new(path), cx);
+    }
+    if msg.content_type == "VIDEO" {
+        return get_message_image(msg, false, cx);
+    }
+    if let Some(bubble) = get_or_load(ImageKey::MediaBubble(msg.id.clone()), cx) {
+        return Some(bubble);
+    }
+    if cx.has_global::<ImageCache>() {
+        return cx.update_global::<ImageCache, _>(|cache, _| {
+            cache
+                .get(&ImageKey::MediaFull(msg.id.clone()))
+                .or_else(|| cache.get(&ImageKey::MediaThumb(msg.id.clone())))
+        });
+    }
+    None
 }
 
 /// Returns the cached [`RenderImage`] for `key`, or schedules a deduplicated
@@ -348,9 +436,13 @@ pub fn get_or_load(key: ImageKey, cx: &mut App) -> Option<Arc<RenderImage>> {
         LookupOutcome::Start(ctx) => *ctx,
     };
     let load_key = key.clone();
+    let max_dim = match &load_key {
+        ImageKey::MediaBubble(_) => Some(BUBBLE_MAX_DIM),
+        _ => None,
+    };
     let task = bridge.spawn(async move {
         let bytes = fetch_bytes(&service, &load_key).await?;
-        tokio::task::spawn_blocking(move || decode_to_render_image(bytes, &svg_renderer))
+        tokio::task::spawn_blocking(move || decode_to_render_image_max(bytes, &svg_renderer, max_dim))
             .await
             .map_err(|e| anyhow!("decode task failed: {e}"))?
     });
@@ -380,7 +472,9 @@ async fn fetch_bytes(service: &LaabService, key: &ImageKey) -> Result<Vec<u8>> {
     match key {
         ImageKey::Avatar(mid) => service.load_avatar_bytes(mid).await,
         ImageKey::MediaThumb(msg_id) => service.load_media_bytes(msg_id, true).await,
-        ImageKey::MediaFull(msg_id) => service.load_media_bytes(msg_id, false).await,
+        ImageKey::MediaBubble(msg_id) | ImageKey::MediaFull(msg_id) => {
+            service.load_media_bytes(msg_id, false).await
+        }
         ImageKey::Sticker(sticker_id) => service.load_sticker_bytes(sticker_id).await,
         ImageKey::LocalFile(path) => {
             let path = path.clone();
@@ -422,6 +516,20 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn downscales_large_raster_images_with_aspect_preserved() {
+        assert_eq!(resized_dims(1680, 840, 840), (840, 420));
+        assert_eq!(resized_dims(400, 300, 840), (400, 300));
+
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let png = make_png(200, 100, [0x11, 0x22, 0x33, 0xFF]);
+        let img = decode_to_render_image_max(png, &renderer, Some(80)).unwrap();
+        let sz = img.size(0);
+        assert_eq!((sz.width.0, sz.height.0), (80, 40));
+        // BGRA byte order preserved after Catmull-Rom downscale.
+        assert_eq!(&img.as_bytes(0).unwrap()[..4], &[0x33, 0x22, 0x11, 0xFF]);
     }
 
     #[test]

@@ -183,7 +183,7 @@ pub fn parse_reactions(raw: &Json) -> Option<Vec<Reaction>> {
 /// Which chat a message belongs to: ours or anything sent to a group/room
 /// lives under `to`; a 1:1 message from someone else under `from`.
 pub fn chat_id_for(from: &str, to: &str, mine: bool) -> String {
-    if mine || to.starts_with('c') || to.starts_with('r') {
+    if mine || to.starts_with('c') || to.starts_with('r') || to.starts_with('m') {
         to.to_string()
     } else {
         from.to_string()
@@ -599,5 +599,11 @@ mod tests {
         }])
         .unwrap();
         assert!(meta.contains("\"A\":\"1\""));
+    }
+
+    #[test]
+    fn routes_square_messages_to_the_chat_mid() {
+        assert_eq!(chat_id_for("p-other", "m-room", false), "m-room");
+        assert_eq!(chat_id_for("p-me", "m-room", true), "m-room");
     }
 }

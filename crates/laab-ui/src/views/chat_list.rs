@@ -38,6 +38,7 @@ pub enum ChatFilter {
     All,
     Friends,
     Groups,
+    Square,
     Official,
     Folder(String),
     Requests,
@@ -178,6 +179,7 @@ pub fn filter_chats(list: &ChatList, filter: &ChatFilter, sort: ChatSort, query:
         .filter(|c| match filter {
             ChatFilter::Friends => c.kind == "dm",
             ChatFilter::Groups => c.kind == "group",
+            ChatFilter::Square => c.kind == "square",
             ChatFilter::Official => c.kind == "bot",
             ChatFilter::Folder(_) => folder_ids.as_ref().is_some_and(|ids| ids.contains(c.id.as_str())),
             ChatFilter::All | ChatFilter::Requests => true,
@@ -933,6 +935,7 @@ impl ChatListView {
             }
         }
         tabs.push((ChatFilter::Groups, "กลุ่ม".into()));
+        tabs.push((ChatFilter::Square, "OpenChat".into()));
         tabs.push((ChatFilter::Official, "บัญชีทางการ".into()));
 
         let mut scroll_tabs = div()
@@ -1652,7 +1655,7 @@ impl ChatListView {
                                 )
                             })
                             .when_some(
-                                if chat.kind == "group" {
+                                if chat.kind == "group" || chat.kind == "square" {
                                     chat.member_count.filter(|n| *n > 0)
                                 } else {
                                     None
@@ -2106,6 +2109,27 @@ mod tests {
         let q = filter_chats(&list, &ChatFilter::All, ChatSort::Recent, "บ่ายสอง");
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].id, "c_work");
+    }
+
+    #[test]
+    fn filter_chats_includes_square_in_all_and_openchat_tab() {
+        let mut list = sample_chat_list();
+        let mut sq = list.chats[0].clone();
+        sq.id = "m_open".into();
+        sq.name = "OpenChat Room".into();
+        sq.kind = "square".into();
+        sq.member_count = Some(42);
+        list.chats.push(sq);
+
+        let all = filter_chats(&list, &ChatFilter::All, ChatSort::Recent, "");
+        assert!(all.iter().any(|c| c.id == "m_open"));
+
+        let open = filter_chats(&list, &ChatFilter::Square, ChatSort::Recent, "");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, "m_open");
+
+        let groups = filter_chats(&list, &ChatFilter::Groups, ChatSort::Recent, "");
+        assert!(!groups.iter().any(|c| c.id == "m_open"));
     }
 
     #[test]

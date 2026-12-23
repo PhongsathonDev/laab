@@ -56,6 +56,36 @@ fn refused(e: line_rs::Error) -> anyhow::Error {
 /// Unsend one of our messages for everyone.
 pub async fn unsend(state: &Arc<AppState>, message_id: &str) -> Result<()> {
     let l = line(state).await?;
+    let square_target = {
+        let store = state.store();
+        store
+            .message(message_id)
+            .ok()
+            .flatten()
+            .filter(|m| line::is_square_chat(&m.chat_id))
+            .and_then(|m| {
+                if line::is_square_thread(&m.chat_id) {
+                    let parent = store.thread_parent(&m.chat_id).ok().flatten()?.0;
+                    Some((parent, Some(m.chat_id)))
+                } else {
+                    Some((m.chat_id, None))
+                }
+            })
+    };
+    if let Some((square_chat_mid, thread_mid)) = square_target {
+        l.client
+            .base
+            .square()
+            .unsend_message(line_rs::service::square::SquareMessageRef {
+                message_id: message_id.into(),
+                square_chat_mid,
+                thread_mid,
+            })
+            .await
+            .map_err(refused)?;
+        line::apply_unsend(state, message_id);
+        return Ok(());
+    }
     let seq = talk_seq(&l).await?;
     l.client
         .base
@@ -250,6 +280,40 @@ async fn send_copy(state: &Arc<AppState>, chat_id: &str, message_id: &str, to: &
         .store()
         .message(message_id)?
         .ok_or_else(|| anyhow!("message_not_found"))?;
+    if line::is_square_chat(to) {
+        match m.content_type.as_str() {
+            kind @ ("IMAGE" | "VIDEO" | "AUDIO" | "FILE") => {
+                use line_rs::obs::{ObjType, ObsFile};
+                let path = crate::media::download_file(state, chat_id, message_id, m.file_name.clone())
+                    .await?;
+                let data = crate::vault::read(&path)?;
+                let name = m.file_name.clone().unwrap_or_else(|| "file".into());
+                let duration = m.duration_ms.and_then(|d| u64::try_from(d).ok());
+                let obj_type = match kind {
+                    "IMAGE" => ObjType::Image,
+                    "VIDEO" => ObjType::Video,
+                    "AUDIO" => ObjType::Audio,
+                    _ => ObjType::File,
+                };
+                l.client
+                    .base
+                    .obs()
+                    .upload_obj_talk(to, obj_type, ObsFile::new(data).name(&name), None, duration)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+            "STICKER" => {
+                let input = sticker_copy(&m).ok_or_else(|| anyhow!("ข้อความนี้ไม่มีสติกเกอร์ให้ส่งต่อ"))?;
+                l.client.send_square_message(to, input).await.map_err(refused_sticker)?;
+            }
+            "CONTACT" => bail!("OpenChat ไม่รองรับการส่งต่อรายชื่อ"),
+            _ if !m.text.trim().is_empty() => {
+                l.client.send_square_message(to, MessageInput::text(m.text.clone())).await?;
+            }
+            _ => bail!("ข้อความนี้ไม่มีเนื้อหาให้ส่งต่อ"),
+        }
+        return Ok(());
+    }
     let chat = l.chat(to);
     match m.content_type.as_str() {
         kind @ ("IMAGE" | "VIDEO" | "AUDIO" | "FILE") => {
@@ -354,9 +418,11 @@ fn last_id(state: &AppState, chat_id: &str) -> String {
 
 /// Hide a chat from the list until a new message arrives.
 pub async fn hide_chat(state: &Arc<AppState>, chat_id: &str) -> Result<()> {
-    let l = line(state).await?;
-    let last = last_id(state, chat_id).parse::<i64>().unwrap_or(0);
-    l.chat(chat_id).set_hidden(true, last).await?;
+    if !line::is_square_chat(chat_id) {
+        let l = line(state).await?;
+        let last = last_id(state, chat_id).parse::<i64>().unwrap_or(0);
+        l.chat(chat_id).set_hidden(true, last).await?;
+    }
     state.store().hide_chat(chat_id)?;
     state.chats_changed();
     Ok(())
@@ -364,9 +430,11 @@ pub async fn hide_chat(state: &Arc<AppState>, chat_id: &str) -> Result<()> {
 
 /// Delete the chat's history on this account (`sendChatRemoved`).
 pub async fn delete_history(state: &Arc<AppState>, chat_id: &str) -> Result<()> {
-    let l = line(state).await?;
-    let last = last_id(state, chat_id);
-    l.chat(chat_id).delete_history(&last).await?;
+    if !line::is_square_chat(chat_id) {
+        let l = line(state).await?;
+        let last = last_id(state, chat_id);
+        l.chat(chat_id).delete_history(&last).await?;
+    }
     state.store().delete_history(chat_id)?;
     state.messages_changed(chat_id);
     state.chats_changed();

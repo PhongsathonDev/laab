@@ -51,6 +51,7 @@ pub enum TimelineEvent {
         message: Message,
         sender_name: String,
     },
+    OpenThread(Message),
     Forward(Message),
     Notice(String),
     AnnouncementsChanged,
@@ -174,10 +175,20 @@ impl TimelineView {
         })
     }
 
-    pub fn is_group(&self) -> bool {
+    pub fn is_square(&self) -> bool {
         self.chat
             .as_ref()
-            .is_some_and(|c| c.kind == "group" || c.id.starts_with('c') || c.id.starts_with('r'))
+            .is_some_and(|c| c.kind == "square" || laab_core::line::is_square_chat(&c.id))
+    }
+
+    pub fn is_group(&self) -> bool {
+        self.chat.as_ref().is_some_and(|c| {
+            c.kind == "group"
+                || c.kind == "square"
+                || c.id.starts_with('c')
+                || c.id.starts_with('r')
+                || laab_core::line::is_square_chat(&c.id)
+        })
     }
 
     /// Switches the timeline to a new chat (or clears it when `None`).
@@ -404,8 +415,27 @@ impl TimelineView {
             ));
         }
 
-        // Announce (groups only, text messages)
-        if is_group && msg.content_type == "NONE" && !msg.text.trim().is_empty() && msg.unsent == 0 {
+        // OpenChat Thread
+        if self.is_square() && msg.unsent == 0 {
+            let w = weak.clone();
+            let m = msg.clone();
+            items.push(ContextMenuItem::action(
+                "ตอบในเธรด",
+                Rc::new(move |_, cx| {
+                    let _ = w.update(cx, |_, cx| {
+                        cx.emit(TimelineEvent::OpenThread(m.clone()));
+                    });
+                }),
+            ));
+        }
+
+        // Announce (Talk groups only, text messages)
+        if is_group
+            && !self.is_square()
+            && msg.content_type == "NONE"
+            && !msg.text.trim().is_empty()
+            && msg.unsent == 0
+        {
             let w = weak.clone();
             let m = msg.clone();
             items.push(ContextMenuItem::action(
@@ -921,13 +951,21 @@ impl TimelineView {
 
         let rows = Rc::new(self.rows.clone());
         let is_group = self.is_group();
+        let is_square = self.is_square();
+        let my_mid = if is_square {
+            self.chat
+                .as_ref()
+                .and_then(|c| c.my_member_mid.clone())
+                .unwrap_or_else(|| self.my_mid.clone())
+        } else {
+            self.my_mid.clone()
+        };
         let open_readers = self.open_readers_msg_id.clone();
         let open_reactions = self.open_reactions_msg_id.clone();
         let focused_msg_id = self.focused_msg_id.clone();
         let search_query = self.search_query.clone();
         let bookmarked_ids = Rc::new(self.bookmarked_ids.clone());
         let name_map = Rc::new(self.build_name_resolver_map());
-        let my_mid = self.my_mid.clone();
         let my_name = self.my_name.clone();
         let weak = cx.entity().downgrade();
 
@@ -1217,6 +1255,14 @@ impl TimelineView {
             }
         });
 
+        let weak_thread = weak.clone();
+        let on_open_thread: crate::views::message_row::OpenThreadCallback =
+            Rc::new(move |msg, _window, cx| {
+                let _ = weak_thread.update(cx, |_, cx| {
+                    cx.emit(TimelineEvent::OpenThread(msg));
+                });
+            });
+
         let callbacks = Rc::new(RowCallbacks {
             on_copy,
             on_mention,
@@ -1228,6 +1274,7 @@ impl TimelineView {
             on_audio_toggle,
             on_flex_action,
             on_focus_message,
+            on_open_thread,
         });
 
         let msg_lookup: Rc<HashMap<String, Message>> = Rc::new(

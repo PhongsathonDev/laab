@@ -9,7 +9,7 @@ import { LAST_CHAT_KEY, notice, setUi, ui, useUi } from "../lib/ui";
 import { foldChat, foldIfNarrow, unfoldChat } from "../lib/fold";
 import { askAboutAnalytics } from "../lib/analytics";
 import { startUpdateChecks } from "../lib/updater";
-import { ChatListColumn } from "./ChatList";
+import { ChatListColumn, FolderTabs } from "./ChatList";
 import { ChatView } from "./ChatView";
 import { ConfirmDialog, Sheets } from "./Dialogs";
 import { FolderDialog } from "./FolderDialog";
@@ -128,40 +128,47 @@ export function MainLayout({ chatId }: { chatId: string | null }) {
     <div className="flex h-full overflow-hidden">
       <Rail />
       <div className="w-px bg-separator" />
-      {/* No width animation: it reflowed the timeline every frame and made
-          drag-resizing chase the cursor. */}
-      <div
-        style={folded && !frame ? undefined : { width: frame?.list ?? width }}
-        className={`relative h-full overflow-hidden ${folded && !frame ? "min-w-0 flex-1" : "shrink-0"} ${frame ? "[contain:strict]" : ""}`}
-      >
-        {page === "friends" ? <FriendsPage /> : page === "add" ? <AddFriendPage /> : <ChatListColumn selected={chatId} />}
-      </div>
-      <div className="relative w-px shrink-0 bg-separator">
-        {!folded && !frame && <ResizeHandle width={width} />}
-        <button
-          title={folded ? "แสดงแชท" : "ซ่อนแชท"}
-          disabled={frame != null}
-          onClick={() => (folded ? unfoldChat() : foldChat(RAIL + 2, width)).catch((e) => notice(errorText(e)))}
-          className="absolute top-[70px] -left-3.5 z-20 grid h-9 w-3.5 place-items-center rounded-l-md bg-separator/70 text-secondary hover:bg-separator"
-        >
-          {/* Points the way the window edge moves: left to hide the chat, right
-              to bring it back. */}
-          <ChevronIcon dir={folded ? "right" : "left"} size={10} />
-        </button>
-      </div>
-      <main
-        className={folded ? "hidden" : frame ? "h-full shrink-0 [contain:strict]" : "min-w-0 flex-1"}
-        style={frame && !folded ? { width: frame.chat } : undefined}
-      >
-        {chatId ? (
-          <ChatView key={chatId} chatId={chatId} main />
-        ) : (
-          <div className="drag flex h-full flex-col items-center justify-center gap-3 text-secondary" data-tauri-drag-region>
-            <BubblesIcon size={52} />
-            <span className="text-[14px]">เลือกแชทเพื่อเริ่มสนทนา</span>
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {page === "chats" && <FolderTabs />}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* No width animation: it reflowed the timeline every frame and made
+              drag-resizing chase the cursor. */}
+          <div
+            style={folded && !frame ? undefined : { width: frame?.list ?? width }}
+            className={`relative h-full overflow-hidden ${folded && !frame ? "min-w-0 flex-1" : "shrink-0"} ${frame ? "[contain:strict]" : ""}`}
+          >
+            {page === "friends" ? <FriendsPage /> : page === "add" ? <AddFriendPage /> : <ChatListColumn selected={chatId} />}
           </div>
-        )}
-      </main>
+          <div className="relative w-px shrink-0 bg-separator">
+            {!folded && !frame && <ResizeHandle width={width} />}
+            <button
+              title={folded ? "แสดงแชท" : "ซ่อนแชท"}
+              disabled={frame != null}
+              onClick={() => (folded ? unfoldChat() : foldChat(RAIL + 2, width)).catch((e) => notice(errorText(e)))}
+              className={`absolute -left-3.5 z-20 grid h-9 w-3.5 place-items-center rounded-l-md bg-separator/70 text-secondary hover:bg-separator ${
+                page === "chats" ? "top-[10px]" : "top-[70px]"
+              }`}
+            >
+              {/* Points the way the window edge moves: left to hide the chat, right
+                  to bring it back. */}
+              <ChevronIcon dir={folded ? "right" : "left"} size={10} />
+            </button>
+          </div>
+          <main
+            className={folded ? "hidden" : frame ? "h-full shrink-0 [contain:strict]" : "min-w-0 flex-1"}
+            style={frame && !folded ? { width: frame.chat } : undefined}
+          >
+            {chatId ? (
+              <ChatView key={chatId} chatId={chatId} main />
+            ) : (
+              <div className="drag flex h-full flex-col items-center justify-center gap-3 text-secondary" data-tauri-drag-region>
+                <BubblesIcon size={52} />
+                <span className="text-[14px]">เลือกแชทเพื่อเริ่มสนทนา</span>
+              </div>
+            )}
+          </main>
+        </div>
+      </div>
       <SearchPalette />
       <ConfirmDialog />
       <Sheets />

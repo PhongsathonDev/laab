@@ -11,6 +11,7 @@ use line_rs::client::{
     Chat as LineChat, Client, ClientEvent as LineEvent, InitOptions, ListenHandle, ListenOptions,
     TalkEvent, TalkMessage, login_with_auth_token, login_with_qr,
 };
+use line_rs::service::square::SquareChatMembersOptions;
 use line_rs::service::talk::{GetChatsOptions, MessageBoxQuery};
 use line_rs::thrift::Value;
 use line_rs::{Device, tv};
@@ -39,6 +40,8 @@ pub struct Line {
     boxes: Mutex<HashMap<String, Value>>,
     /// Raw (decrypted) media messages, kept so attachments can be downloaded.
     media: Mutex<HashMap<String, Value>>,
+    /// Per-OpenChat/thread backward pagination token (`Some(None)` = reached start).
+    square_back_cursor: Mutex<HashMap<String, Option<String>>>,
     syncing: AtomicBool,
     /// A catch-up after missed events is waiting to run (see [`resync`]).
     resync_pending: AtomicBool,
@@ -468,6 +471,7 @@ async fn connected_attempt(
         tasks: Mutex::new(Vec::new()),
         boxes: Mutex::new(HashMap::new()),
         media: Mutex::new(HashMap::new()),
+        square_back_cursor: Mutex::new(HashMap::new()),
         syncing: AtomicBool::new(false),
         resync_pending: AtomicBool::new(false),
         retrying: AtomicBool::new(false),
@@ -533,7 +537,7 @@ async fn connected_attempt(
     }
     *line.listen.lock().unwrap() = Some(client.listen(ListenOptions {
         talk: true,
-        square: false,
+        square: true,
         polling: false,
     }));
 
@@ -1033,6 +1037,177 @@ async fn handle_event(state: &Arc<AppState>, line: &Arc<Line>, ev: LineEvent) {
             TalkEvent::ChatUpdated { chat_mid, .. } => refresh_chat_row(state, line, &chat_mid).await,
             _ => {}
         },
+        LineEvent::SquareMessage(m) => {
+            let chat_id = m.to().id;
+            if chat_id.is_empty() {
+                return;
+            }
+            let my_member_mid = resolve_my_member_mid(state, line, &chat_id).await;
+            if let Some(msg) = square_message_from_value(m.message(), &chat_id, my_member_mid.as_deref()) {
+                ingest_live(state, line, msg).await;
+            }
+        }
+        LineEvent::SquareEvent(ev) => {
+            let kind = ev["type"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| ev["type"].to_json().to_string());
+            let payload = &ev["payload"];
+            match kind.as_str() {
+                "NOTIFICATION_MESSAGE" => {
+                    let n = &payload["notificationMessage"];
+                    let sender_name = n["senderDisplayName"].as_str().unwrap_or("");
+                    let sender_mid = n["squareMessage"]["message"]["from"].as_str().unwrap_or("");
+                    if !sender_name.is_empty() && sender_mid.starts_with('p') {
+                        let known = state
+                            .store()
+                            .people()
+                            .ok()
+                            .is_some_and(|p| p.contains_key(sender_mid));
+                        if !known {
+                            logged(
+                                "saving square sender name",
+                                state.store().upsert_users(&[(
+                                    sender_mid.to_string(),
+                                    sender_name.to_string(),
+                                    None,
+                                    None,
+                                )]),
+                            );
+                        }
+                    }
+                }
+                "NOTIFIED_DESTROY_MESSAGE" => {
+                    if let Some(id) = payload["notifiedDestroyMessage"]["messageId"]
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| {
+                            payload["notifiedDestroyMessage"]["messageId"]
+                                .as_i64()
+                                .map(|i| i.to_string())
+                        })
+                    {
+                        apply_unsend(state, &id);
+                    }
+                }
+                "NOTIFIED_LEAVE_SQUARE_CHAT" => {
+                    let p = &payload["notifiedLeaveSquareChat"];
+                    if let Some(chat_mid) = p["squareChatMid"].as_str() {
+                        let left_mid = p["squareMemberMid"].as_str();
+                        let me = state.store().my_member_mid(chat_mid).ok().flatten();
+                        if me.is_some() && left_mid == me.as_deref() {
+                            state.members_loaded.lock().unwrap().remove(chat_mid);
+                            logged("hiding a square chat we left", state.store().hide_chat(chat_mid));
+                            state.chats_changed();
+                        } else {
+                            state.members_loaded.lock().unwrap().remove(chat_mid);
+                            state.members_changed(chat_mid);
+                        }
+                    }
+                }
+                "NOTIFIED_KICKOUT_FROM_SQUARE" => {
+                    let p = &payload["notifiedKickoutFromSquare"];
+                    if let Some(chat_mid) = p["squareChatMid"].as_str() {
+                        let me = state.store().my_member_mid(chat_mid).ok().flatten();
+                        let kicked_me = me.as_deref().is_some_and(|m| {
+                            p["kickees"]
+                                .as_list()
+                                .unwrap_or_default()
+                                .iter()
+                                .any(|k| k["squareMemberMid"].as_str() == Some(m))
+                        });
+                        if kicked_me {
+                            state.members_loaded.lock().unwrap().remove(chat_mid);
+                            logged(
+                                "hiding a square chat we were removed from",
+                                state.store().hide_chat(chat_mid),
+                            );
+                            state.chats_changed();
+                        } else {
+                            state.members_loaded.lock().unwrap().remove(chat_mid);
+                            state.members_changed(chat_mid);
+                        }
+                    }
+                }
+                "NOTIFIED_MARK_AS_READ" => {
+                    let p = &payload["notifiedMarkAsRead"];
+                    if let (Some(chat_mid), Some(message_id)) =
+                        (p["squareChatMid"].as_str(), p["messageId"].as_str())
+                    {
+                        let reader_mid = p["sMemberMid"].as_str();
+                        let me = state.store().my_member_mid(chat_mid).ok().flatten();
+                        if me.is_some() && reader_mid == me.as_deref() {
+                            apply_checked(state, chat_mid, message_id);
+                        }
+                    }
+                }
+                "NOTIFIED_UPDATE_SQUARE_CHAT" => {
+                    if let Some(chat_mid) = payload["notifiedUpdateSquareChat"]["squareChat"]["squareChatMid"].as_str() {
+                        refresh_chat_row(state, line, chat_mid).await;
+                    }
+                }
+                "NOTIFICATION_THREAD_MESSAGE" => {
+                    let n = &payload["notificationThreadMessage"];
+                    let (Some(thread_mid), Some(chat_mid)) =
+                        (n["threadMid"].as_str(), n["chatMid"].as_str())
+                    else {
+                        return;
+                    };
+                    let sender_name = n["senderDisplayName"].as_str().unwrap_or("");
+                    let Some(raw_msg) = n["squareMessage"].get("message") else {
+                        return;
+                    };
+                    let my_member_mid = resolve_my_member_mid(state, line, chat_mid).await;
+                    let Some(mut msg) =
+                        square_message_from_value(raw_msg, thread_mid, my_member_mid.as_deref())
+                    else {
+                        return;
+                    };
+                    msg.thread_mid = Some(thread_mid.to_string());
+                    let root_id = n["threadRootMessageId"].as_str().unwrap_or("");
+                    let total = n["totalMessageCount"].as_i64();
+                    {
+                        let mut store = state.store();
+                        if !sender_name.is_empty()
+                            && let Some(sender) = msg.sender_id.as_ref().filter(|s| s.starts_with('p'))
+                            && !store.people().ok().is_some_and(|p| p.contains_key(sender))
+                        {
+                            logged(
+                                "saving thread sender name",
+                                store.upsert_users(&[(
+                                    sender.clone(),
+                                    sender_name.to_string(),
+                                    None,
+                                    None,
+                                )]),
+                            );
+                        }
+                        logged("saving thread message", store.upsert_messages(std::slice::from_ref(&msg)));
+                        logged(
+                            "saving thread meta",
+                            store.upsert_thread(thread_mid, chat_mid, root_id, total),
+                        );
+                    }
+                    state.messages_changed(thread_mid);
+                    state.messages_changed(chat_mid);
+                }
+                "NOTIFIED_UPDATE_THREAD_ROOT_MESSAGE_STATUS" => {
+                    let p = &payload["notifiedUpdateThreadRootMessageStatus"];
+                    if let (Some(chat_mid), Some(thread_mid)) =
+                        (p["chatMid"].as_str(), p["threadMid"].as_str())
+                    {
+                        let root_id = p["threadRootMessageId"].as_str().unwrap_or("");
+                        let total = p["totalMessageCount"].as_i64();
+                        logged(
+                            "updating thread root status",
+                            state.store().upsert_thread(thread_mid, chat_mid, root_id, total),
+                        );
+                        state.messages_changed(chat_mid);
+                    }
+                }
+                _ => {}
+            }
+        }
         LineEvent::Event(op) => {
             let kind = op["type"]
                 .as_str()
@@ -1061,7 +1236,6 @@ async fn handle_event(state: &Arc<AppState>, line: &Arc<Line>, ev: LineEvent) {
                 _ => {}
             }
         }
-        _ => {}
     }
 }
 
@@ -1165,8 +1339,8 @@ async fn ingest_live(state: &Arc<AppState>, line: &Arc<Line>, msg: Message) {
     };
     // Update or create the chat row.
     let existing = state.store().chat(&chat_id).ok().flatten();
-    let mut chat = match existing {
-        Some(c) => c,
+    let (mut chat, square_meta) = match existing {
+        Some(c) => (c, None),
         None => new_chat_row(state, line, &chat_id).await,
     };
     if !known {
@@ -1177,13 +1351,32 @@ async fn ingest_live(state: &Arc<AppState>, line: &Arc<Line>, msg: Message) {
         }
     }
     logged("saving chat", state.store().upsert_chats(std::slice::from_ref(&chat)));
+    if let Some((square_mid, my_member_mid)) = square_meta
+        && (square_mid.is_some() || my_member_mid.is_some())
+    {
+        logged(
+            "saving square meta",
+            state.store().set_square_meta(&chat_id, square_mid.as_deref(), my_member_mid.as_deref()),
+        );
+    }
     state.messages_changed(&chat_id);
     state.chats_changed();
     if known {
         return;
     }
     if focused && active && !msg.mine {
-        logged("marking read", line.chat(&chat_id).mark_as_read(&msg.id).await);
+        if is_square_chat(&chat_id) {
+            logged(
+                "marking square read",
+                line.client
+                    .base
+                    .square()
+                    .mark_as_read(tv!({"request": {"squareChatMid": chat_id, "messageId": msg.id}}))
+                    .await,
+            );
+        } else {
+            logged("marking read", line.chat(&chat_id).mark_as_read(&msg.id).await);
+        }
     }
     let focus = state.focus.lock().unwrap_or_else(|e| e.into_inner()).clone();
     crate::notify::maybe_notify(
@@ -1198,14 +1391,35 @@ async fn ingest_live(state: &Arc<AppState>, line: &Arc<Line>, msg: Message) {
     );
 }
 
-async fn new_chat_row(state: &Arc<AppState>, line: &Arc<Line>, chat_id: &str) -> Chat {
+async fn new_chat_row(
+    state: &Arc<AppState>,
+    line: &Arc<Line>,
+    chat_id: &str,
+) -> (Chat, Option<(Option<String>, Option<String>)>) {
     let mut chat = Chat {
         id: chat_id.into(),
         name: chat_id.into(),
         kind: kind_for(chat_id, false),
         ..Default::default()
     };
-    if chat_id.starts_with('c') || chat_id.starts_with('r') {
+    let mut square_meta = None;
+    if is_square_chat(chat_id) {
+        if let Ok(res) = line
+            .client
+            .base
+            .square()
+            .call("getSquareChat", tv!({"request": {"squareChatMid": chat_id}}))
+            .await
+        {
+            let json = res.to_json();
+            square_meta = Some(apply_square_chat(
+                &mut chat,
+                &json["squareChat"],
+                &json["squareChatMember"],
+                &json["squareChatStatus"],
+            ));
+        }
+    } else if chat_id.starts_with('c') || chat_id.starts_with('r') {
         if let Ok(c) = line.client.get_chat(chat_id).await {
             let people = state.store().people().unwrap_or_default();
             apply_group(&mut chat, &c.raw.to_json(), &line.me, &people);
@@ -1227,7 +1441,7 @@ async fn new_chat_row(state: &Arc<AppState>, line: &Arc<Line>, chat_id: &str) ->
         chat.picture = c.picture;
         chat.kind = if c.bot { "bot".into() } else { "dm".into() };
     }
-    chat
+    (chat, square_meta)
 }
 
 /// Delete a chat's history on this Mac, after it was deleted on LINE.
@@ -1263,7 +1477,32 @@ pub async fn refresh_chat_row(state: &Arc<AppState>, line: &Arc<Line>, chat_id: 
     let Some(mut chat) = state.store().chat(chat_id).ok().flatten() else {
         return;
     };
-    if chat_id.starts_with('c') || chat_id.starts_with('r') {
+    if is_square_chat(chat_id) {
+        match line
+            .client
+            .base
+            .square()
+            .call("getSquareChat", tv!({"request": {"squareChatMid": chat_id}}))
+            .await
+        {
+            Ok(res) => {
+                let json = res.to_json();
+                let (square_mid, my_member_mid) =
+                    apply_square_chat(&mut chat, &json["squareChat"], &json["squareChatMember"], &json["squareChatStatus"]);
+                logged("saving an updated square chat", state.store().upsert_chats(&[chat]));
+                logged(
+                    "saving square meta",
+                    state.store().set_square_meta(chat_id, square_mid.as_deref(), my_member_mid.as_deref()),
+                );
+                state.chats_changed();
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("reloading an updated square chat: {}", e.full_message());
+                return;
+            }
+        }
+    } else if chat_id.starts_with('c') || chat_id.starts_with('r') {
         match line.client.get_chat(chat_id).await {
             Ok(c) => {
                 let json = c.raw.to_json();
@@ -1296,14 +1535,100 @@ pub async fn refresh_chat_row(state: &Arc<AppState>, line: &Arc<Line>, chat_id: 
     state.chats_changed();
 }
 
+pub fn is_square_thread(id: &str) -> bool {
+    id.starts_with('t')
+}
+
+pub fn is_square_chat(id: &str) -> bool {
+    id.starts_with('m') || is_square_thread(id)
+}
+
 fn kind_for(mid: &str, bot: bool) -> String {
-    if mid.starts_with('c') || mid.starts_with('r') {
+    if is_square_chat(mid) {
+        "square".into()
+    } else if mid.starts_with('c') || mid.starts_with('r') {
         "group".into()
     } else if bot {
         "bot".into()
     } else {
         "dm".into()
     }
+}
+
+/// Apply `SquareChat`, `SquareChatMember`, and `SquareChatStatus` JSON to a `Chat` row.
+/// Returns `(square_mid, my_member_mid)`.
+fn apply_square_chat(
+    chat: &mut Chat,
+    sc: &Json,
+    cm: &Json,
+    st: &Json,
+) -> (Option<String>, Option<String>) {
+    if let Some(name) = str_of(&sc["name"]) {
+        chat.name = name;
+    }
+    if let Some(pic) = str_of(&sc["chatImageObsHash"]) {
+        chat.picture = Some(pic);
+    }
+    let square_mid = str_of(&sc["squareMid"]);
+    let my_member_mid = str_of(&cm["squareMemberMid"]);
+    if let Some(notify) = cm["notificationForMessage"].as_bool() {
+        chat.muted = !notify;
+    }
+    let other = &st["otherStatus"];
+    if let Some(count) = num_of(&other["memberCount"]) {
+        chat.member_count = Some(count as i64);
+    }
+    if let Some(unread) = num_of(&other["unreadMessageCount"]) {
+        chat.unread = unread as i64;
+    }
+    (square_mid, my_member_mid)
+}
+
+/// Convert an inner thrift `Message` from a `SquareMessage` into our `Message` model.
+pub fn square_message_from_value(
+    raw_msg: &Value,
+    chat_id: &str,
+    my_member_mid: Option<&str>,
+) -> Option<Message> {
+    let json = message_json(raw_msg);
+    let me = my_member_mid.unwrap_or("");
+    let mut msg = convert::message_from_json(&json, me, true)?;
+    msg.chat_id = chat_id.to_string();
+    msg.mine = my_member_mid.is_some_and(|m| msg.sender_id.as_deref() == Some(m));
+    Some(msg)
+}
+
+/// Look up our `squareMemberMid` in an OpenChat, fetching and persisting it if absent.
+pub async fn resolve_my_member_mid(
+    state: &AppState,
+    line: &Line,
+    chat_id: &str,
+) -> Option<String> {
+    if let Ok(Some(mid)) = state.store().my_member_mid(chat_id) {
+        return Some(mid);
+    }
+    let res = line
+        .client
+        .base
+        .square()
+        .call(
+            "getSquareChat",
+            tv!({"request": {"squareChatMid": chat_id}}),
+        )
+        .await
+        .ok()?;
+    let json = res.to_json();
+    let square_mid = str_of(&json["squareChat"]["squareMid"]);
+    let my_member_mid = str_of(&json["squareChatMember"]["squareMemberMid"]);
+    if square_mid.is_some() || my_member_mid.is_some() {
+        logged(
+            "saving square meta",
+            state
+                .store()
+                .set_square_meta(chat_id, square_mid.as_deref(), my_member_mid.as_deref()),
+        );
+    }
+    my_member_mid
 }
 
 fn apply_group(
@@ -1806,6 +2131,60 @@ pub async fn refresh_chats(state: &Arc<AppState>, full: bool) -> Result<()> {
             }
         }
     }
+    // OpenChat (Square) rooms we joined.
+    let mut square_meta: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut squares_ok = false;
+    let mut sq_token: Option<String> = None;
+    loop {
+        let mut req = tv!({"limit": 100});
+        if let Some(t) = sq_token.take() {
+            req.insert("continuationToken", t);
+        }
+        let mut args = Value::object();
+        args.insert("request", req);
+        match line.client.base.square().get_joined_square_chats(args).await {
+            Ok(res) => {
+                squares_ok = true;
+                let json = res.to_json();
+                let chat_members = &json["chatMembers"];
+                let statuses = &json["statuses"];
+                for sc in json["chats"].as_array().into_iter().flatten() {
+                    let Some(mid) = str_of(&sc["squareChatMid"]) else {
+                        continue;
+                    };
+                    let cm = &chat_members[mid.as_str()];
+                    let st = &statuses[mid.as_str()];
+                    let mut row = Chat {
+                        id: mid.clone(),
+                        name: mid.clone(),
+                        kind: "square".into(),
+                        ..Default::default()
+                    };
+                    let (square_mid, my_member_mid) = apply_square_chat(&mut row, sc, cm, st);
+                    if cm["notificationForMessage"].is_boolean() {
+                        server_mute.insert(mid.clone());
+                    }
+                    if let Some(last_raw) = res["statuses"][mid.as_str()]["lastMessage"].get("message")
+                        && !last_raw.is_null()
+                        && let Some(m) = square_message_from_value(last_raw, &mid, my_member_mid.as_deref())
+                    {
+                        row.preview = convert::preview_line(&m);
+                        row.last_activity = row.last_activity.max(m.created_time);
+                    }
+                    square_meta.push((mid.clone(), square_mid, my_member_mid));
+                    rows.insert(mid, row);
+                }
+                match str_of(&json["continuationToken"]) {
+                    Some(t) => sq_token = Some(t),
+                    None => break,
+                }
+            }
+            Err(e) => {
+                tracing::warn!("getJoinedSquareChats: {}", e.full_message());
+                break;
+            }
+        }
+    }
     let listed: HashSet<String> = rows.keys().cloned().collect();
 
     // Chats from people who are not friends wait in LINE's message request
@@ -1857,12 +2236,21 @@ pub async fn refresh_chats(state: &Arc<AppState>, full: bool) -> Result<()> {
             .collect()
     };
     state.store().upsert_chats(&merged)?;
+    {
+        let store = state.store();
+        for (mid, square_mid, my_member_mid) in &square_meta {
+            logged(
+                "saving square meta",
+                store.set_square_meta(mid, square_mid.as_deref(), my_member_mid.as_deref()),
+            );
+        }
+    }
     apply_box_states(state, &hidden, &removed);
     // Only a complete list can say a chat is gone (a group we left, a
     // deleted chat or friend): leave those out until a new message.
-    if boxes_complete && groups_ok {
-        drop_unlisted(state, &line, &listed);
-    }
+    // Talk and Square lists are pruned independently so a transient error
+    // on one never hides chats from the other.
+    drop_unlisted(state, &line, &listed, boxes_complete && groups_ok, squares_ok);
     state.chats_changed();
     state.status("เชื่อม LINE แล้ว");
 
@@ -1899,12 +2287,22 @@ fn apply_box_states(state: &AppState, hidden: &[String], removed: &[(String, i64
 
 /// Leave out of the list every chat LINE no longer lists, except Keep Memo
 /// and the chat on screen. A new message brings one back.
-fn drop_unlisted(state: &AppState, line: &Line, listed: &HashSet<String>) {
+fn drop_unlisted(
+    state: &AppState,
+    line: &Line,
+    listed: &HashSet<String>,
+    talk_ok: bool,
+    squares_ok: bool,
+) {
     let focused = state.focus.lock().unwrap().chat.clone();
     let store = state.store();
     let Ok(visible) = store.chats() else { return };
     for c in visible {
         if listed.contains(&c.id) || c.id == line.me || Some(&c.id) == focused.as_ref() {
+            continue;
+        }
+        let is_sq = is_square_chat(&c.id);
+        if (is_sq && !squares_ok) || (!is_sq && !talk_ok) {
             continue;
         }
         logged("leaving out a chat LINE no longer lists", store.hide_chat(&c.id));
@@ -1974,6 +2372,15 @@ async fn sync_history(state: &Arc<AppState>, full: bool) {
 /// The latest 100 messages of a chat, decrypted and stored.
 pub async fn fetch_history(state: &Arc<AppState>, chat_id: &str) -> Result<usize> {
     let line = state.line().await.ok_or_else(|| anyhow!("not_logged_in"))?;
+    if is_square_thread(chat_id) {
+        let Some((parent_chat_id, _)) = state.store().thread_parent(chat_id)? else {
+            return Ok(0);
+        };
+        return fetch_thread_history(state, &line, &parent_chat_id, chat_id, None).await;
+    }
+    if is_square_chat(chat_id) {
+        return fetch_square_history(state, &line, chat_id, None).await;
+    }
     let raws = recent_raw(&line, chat_id, HISTORY_LIMIT).await?;
     Ok(store_raws(state, &line, chat_id, raws).await?.len())
 }
@@ -1982,6 +2389,25 @@ pub async fn fetch_history(state: &Arc<AppState>, chat_id: &str) -> Result<usize
 /// how many were new; 0 means the start of the chat's history.
 pub async fn fetch_older(state: &Arc<AppState>, chat_id: &str) -> Result<usize> {
     let line = state.line().await.ok_or_else(|| anyhow!("not_logged_in"))?;
+    if is_square_thread(chat_id) {
+        let Some((parent_chat_id, _)) = state.store().thread_parent(chat_id)? else {
+            return Ok(0);
+        };
+        let token = match line.square_back_cursor.lock().unwrap().get(chat_id).cloned() {
+            Some(None) => return Ok(0),
+            Some(Some(t)) => Some(t),
+            None => None,
+        };
+        return fetch_thread_history(state, &line, &parent_chat_id, chat_id, token).await;
+    }
+    if is_square_chat(chat_id) {
+        let token = match line.square_back_cursor.lock().unwrap().get(chat_id).cloned() {
+            Some(None) => return Ok(0),
+            Some(Some(t)) => Some(t),
+            None => None,
+        };
+        return fetch_square_history(state, &line, chat_id, token).await;
+    }
     let Some((delivered, id)) = state.store().oldest_cursor(chat_id)? else {
         return fetch_history(state, chat_id).await;
     };
@@ -2102,7 +2528,242 @@ pub async fn recent_raw(line: &Line, chat_id: &str, limit: i32) -> Result<Vec<Va
     Ok(list.as_list().map(|l| l.to_vec()).unwrap_or_default())
 }
 
-/// Group members with names. Unknown names are fetched from LINE.
+async fn fetch_square_history(
+    state: &Arc<AppState>,
+    line: &Arc<Line>,
+    chat_id: &str,
+    continuation_token: Option<String>,
+) -> Result<usize> {
+    let my_member_mid = resolve_my_member_mid(state, line, chat_id).await;
+    let mut req = tv!({
+        "squareChatMid": chat_id,
+        "limit": HISTORY_LIMIT,
+        "direction": "BACKWARD",
+    });
+    if let Some(t) = continuation_token {
+        req.insert("continuationToken", t);
+    }
+    let mut args = Value::object();
+    args.insert("request", req);
+    let res = line
+        .client
+        .base
+        .square()
+        .call("fetchSquareChatEvents", args)
+        .await?;
+    let next_token = res["continuationToken"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let events = res["events"].as_list().map(|l| l.to_vec()).unwrap_or_default();
+    let has_more = next_token.is_some() && !events.is_empty();
+    line.square_back_cursor
+        .lock()
+        .unwrap()
+        .insert(chat_id.to_string(), if has_more { next_token } else { None });
+
+    let people = state.store().people().unwrap_or_default();
+    let mut new_users: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    let mut messages: Vec<Message> = Vec::new();
+    let mut threads: Vec<(String, String, Option<i64>)> = Vec::new();
+    let mut seen_senders: HashSet<String> = HashSet::new();
+    for ev in events {
+        let payload = &ev["payload"];
+        let entry = payload
+            .get("receiveMessage")
+            .or_else(|| payload.get("sendMessage"))
+            .or_else(|| payload.get("notificationMessage"));
+        let Some(entry) = entry else {
+            continue;
+        };
+        let Some(raw_msg) = entry["squareMessage"].get("message") else {
+            continue;
+        };
+        if let Some(mut m) = square_message_from_value(raw_msg, chat_id, my_member_mid.as_deref()) {
+            let thread_mid = entry["threadMid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    entry["squareMessage"]["threadInfo"]["chatThreadMid"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_string);
+            let total_count = entry["threadTotalMessageCount"].as_i64();
+            if let Some(ref tid) = thread_mid {
+                m.thread_mid = Some(tid.clone());
+                if let Some(c) = total_count {
+                    m.thread_count = c;
+                }
+                threads.push((tid.clone(), m.id.clone(), total_count));
+            }
+            if let Some(name) = entry["senderDisplayName"].as_str().filter(|s| !s.is_empty())
+                && let Some(sender) = m.sender_id.as_ref().filter(|s| s.starts_with('p'))
+                && !people.contains_key(sender)
+                && seen_senders.insert(sender.clone())
+            {
+                new_users.push((sender.clone(), name.to_string(), None, None));
+            }
+            messages.push(m);
+        }
+    }
+    let fresh = {
+        let mut store = state.store();
+        if !new_users.is_empty() {
+            logged("saving square senders", store.upsert_users(&new_users));
+        }
+        let fresh = messages
+            .iter()
+            .filter(|m| !store.contains_message(&m.id).unwrap_or(false))
+            .count();
+        store.upsert_messages(&messages)?;
+        for (tid, root_id, count) in &threads {
+            logged("saving thread meta", store.upsert_thread(tid, chat_id, root_id, *count));
+        }
+        fresh
+    };
+    if !messages.is_empty() {
+        refresh_preview(state, chat_id);
+    }
+    state.messages_changed(chat_id);
+    if unnamed_senders(state, chat_id, &messages) {
+        let s = state.clone();
+        let c = chat_id.to_string();
+        tokio::spawn(async move {
+            logged("loading square members", load_members(&s, &c, true).await);
+        });
+    }
+    Ok(fresh)
+}
+
+/// Fetch messages inside an OpenChat thread (`fetchSquareChatEvents` with `threadMid`).
+pub async fn fetch_thread_history(
+    state: &Arc<AppState>,
+    line: &Arc<Line>,
+    chat_id: &str,
+    thread_mid: &str,
+    continuation_token: Option<String>,
+) -> Result<usize> {
+    let my_member_mid = resolve_my_member_mid(state, line, chat_id).await;
+    let mut req = tv!({
+        "squareChatMid": chat_id,
+        "threadMid": thread_mid,
+        "limit": HISTORY_LIMIT,
+        "direction": "BACKWARD",
+    });
+    if let Some(t) = continuation_token {
+        req.insert("continuationToken", t);
+    }
+    let mut args = Value::object();
+    args.insert("request", req);
+    let res = line
+        .client
+        .base
+        .square()
+        .call("fetchSquareChatEvents", args)
+        .await?;
+    let next_token = res["continuationToken"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let events = res["events"].as_list().map(|l| l.to_vec()).unwrap_or_default();
+    let has_more = next_token.is_some() && !events.is_empty();
+    line.square_back_cursor
+        .lock()
+        .unwrap()
+        .insert(thread_mid.to_string(), if has_more { next_token } else { None });
+
+    let people = state.store().people().unwrap_or_default();
+    let mut new_users: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    let mut messages: Vec<Message> = Vec::new();
+    let mut seen_senders: HashSet<String> = HashSet::new();
+    for ev in events {
+        let payload = &ev["payload"];
+        let entry = payload
+            .get("receiveMessage")
+            .or_else(|| payload.get("sendMessage"))
+            .or_else(|| payload.get("notificationMessage"))
+            .or_else(|| payload.get("notificationThreadMessage"));
+        let Some(entry) = entry else {
+            continue;
+        };
+        let Some(raw_msg) = entry["squareMessage"].get("message") else {
+            continue;
+        };
+        if let Some(mut m) = square_message_from_value(raw_msg, thread_mid, my_member_mid.as_deref()) {
+            m.thread_mid = Some(thread_mid.to_string());
+            if let Some(name) = entry["senderDisplayName"].as_str().filter(|s| !s.is_empty())
+                && let Some(sender) = m.sender_id.as_ref().filter(|s| s.starts_with('p'))
+                && !people.contains_key(sender)
+                && seen_senders.insert(sender.clone())
+            {
+                new_users.push((sender.clone(), name.to_string(), None, None));
+            }
+            messages.push(m);
+        }
+    }
+    let fresh = {
+        let mut store = state.store();
+        if !new_users.is_empty() {
+            logged("saving thread senders", store.upsert_users(&new_users));
+        }
+        let fresh = messages
+            .iter()
+            .filter(|m| !store.contains_message(&m.id).unwrap_or(false))
+            .count();
+        store.upsert_messages(&messages)?;
+        let stored_count = store.thread_message_count(thread_mid).unwrap_or(0);
+        if stored_count > 0 {
+            logged("syncing thread count", store.bump_thread_count(thread_mid, Some(stored_count)));
+        }
+        fresh
+    };
+    state.messages_changed(thread_mid);
+    state.messages_changed(chat_id);
+    Ok(fresh)
+}
+
+/// Resolve (or look up) the `threadMid` for a root message and load its latest replies.
+pub async fn open_thread(
+    state: &Arc<AppState>,
+    chat_id: &str,
+    root_message_id: &str,
+    thread_mid: Option<String>,
+) -> Result<String> {
+    let line = state.line().await.ok_or_else(|| anyhow!("not_logged_in"))?;
+    let tid = match thread_mid.filter(|s| !s.is_empty()) {
+        Some(t) => t,
+        None => {
+            let res = line
+                .client
+                .base
+                .square()
+                .get_square_thread_mid(tv!({
+                    "request": {
+                        "chatMid": chat_id,
+                        "messageId": root_message_id,
+                    }
+                }))
+                .await?;
+            res["threadMid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| anyhow!("thread_mid_missing"))?
+        }
+    };
+    state
+        .store()
+        .upsert_thread(&tid, chat_id, root_message_id, None)?;
+    state.messages_changed(chat_id);
+    logged(
+        "loading thread history",
+        fetch_thread_history(state, &line, chat_id, &tid, None).await,
+    );
+    Ok(tid)
+}
+
+/// Group or OpenChat members with names. Unknown names are fetched from LINE.
 pub async fn load_members(
     state: &Arc<AppState>,
     chat_id: &str,
@@ -2123,6 +2784,64 @@ pub async fn load_members(
     };
     if chat_id.starts_with('u') {
         return Ok(cached);
+    }
+    if is_square_chat(chat_id) {
+        let my_member_mid = resolve_my_member_mid(state, &line, chat_id).await;
+        let mut members: Vec<ChatMember> = Vec::new();
+        let mut users: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..2 {
+            let res = line
+                .client
+                .base
+                .square()
+                .get_square_chat_members(SquareChatMembersOptions {
+                    square_chat_mid: chat_id.into(),
+                    continuation_token: token.take(),
+                    limit: Some(100),
+                    search_option: None,
+                })
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let json = res.to_json();
+            for m in json["squareChatMembers"].as_array().into_iter().flatten() {
+                let Some(mid) = str_of(&m["squareMemberMid"]) else {
+                    continue;
+                };
+                if my_member_mid.as_deref() == Some(mid.as_str()) {
+                    continue;
+                }
+                let name = str_of(&m["displayName"]).unwrap_or_else(|| mid.clone());
+                let picture = str_of(&m["profileImageObsHash"]);
+                users.push((mid.clone(), name.clone(), picture.clone(), None));
+                members.push(ChatMember {
+                    mid,
+                    name,
+                    picture,
+                    all: false,
+                    invited: false,
+                });
+            }
+            match str_of(&json["continuationToken"]) {
+                Some(t) => token = Some(t),
+                None => break,
+            }
+        }
+        {
+            let mut store = state.store();
+            if !users.is_empty() {
+                store.upsert_users(&users)?;
+            }
+            store.upsert_members(chat_id, &members)?;
+        }
+        state
+            .members_loaded
+            .lock()
+            .unwrap()
+            .insert(chat_id.to_string(), now_ms());
+        state.members_changed(chat_id);
+        state.messages_changed(chat_id);
+        return state.store().members(chat_id);
     }
     let chat = line
         .client
@@ -2191,6 +2910,9 @@ pub async fn load_members(
 
 /// `getMessageReadRange` → reader mid → furthest message id read.
 pub async fn read_status(state: &Arc<AppState>, chat_id: &str) -> Result<()> {
+    if is_square_chat(chat_id) {
+        return Ok(());
+    }
     let Some(line) = state.line().await else {
         return Ok(());
     };
@@ -2231,6 +2953,9 @@ pub async fn raw_message(state: &Arc<AppState>, chat_id: &str, message_id: &str)
     if let Some(raw) = state.store().raw_message(message_id)? {
         return Ok(raw);
     }
+    if is_square_chat(chat_id) {
+        return Err(anyhow!("not_in_recent_100"));
+    }
     let line = state.line().await.ok_or_else(|| anyhow!("not_logged_in"))?;
     for raw in recent_raw(&line, chat_id, 100).await? {
         if raw["id"].as_str() == Some(message_id) {
@@ -2251,6 +2976,9 @@ pub async fn ensure_media_message(
     chat_id: &str,
     message_id: &str,
 ) -> Result<()> {
+    if is_square_chat(chat_id) {
+        return Ok(());
+    }
     if line.has_media(message_id) {
         return Ok(());
     }
@@ -2467,5 +3195,33 @@ mod tests {
         clear_session_caches(&state);
         assert!(state.members_loaded.lock().unwrap().is_empty());
         assert!(state.calendars.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn square_chat_helpers_and_message_ownership() {
+        assert!(is_square_chat("m123456"));
+        assert!(is_square_chat("t123456"));
+        assert!(is_square_thread("t123456"));
+        assert!(!is_square_thread("m123456"));
+        assert!(!is_square_chat("c123456"));
+        assert!(!is_square_chat("u123456"));
+        assert_eq!(kind_for("m123456", false), "square");
+
+        let raw = tv!({
+            "id": "sq-42",
+            "from": "p-me",
+            "to": "m-chat",
+            "contentType": "NONE",
+            "text": "hello square",
+            "createdTime": 1700000000000_i64,
+        });
+        let mine = square_message_from_value(&raw, "m-chat", Some("p-me")).unwrap();
+        assert!(mine.mine);
+        assert_eq!(mine.chat_id, "m-chat");
+        assert_eq!(mine.text, "hello square");
+
+        let theirs = square_message_from_value(&raw, "m-chat", Some("p-other")).unwrap();
+        assert!(!theirs.mine);
+        assert_eq!(theirs.chat_id, "m-chat");
     }
 }

@@ -28,6 +28,7 @@ use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 use crate::views::bookmarks::{BookmarksBarCallbacks, render_bookmarks_bar};
 use crate::views::composer::{ComposerEvent, ComposerView};
+use crate::views::thread_panel::{ThreadPanelEvent, ThreadPanelView};
 use crate::views::login::is_authenticated_state;
 use crate::views::message_row::{StringCallback, UnitCallback};
 use crate::views::sticker_panel::{StickerPanelEvent, StickerPanelView};
@@ -37,8 +38,15 @@ fn composer_disabled_for(session_state: &str, chat: Option<&Chat>) -> bool {
     !is_authenticated_state(session_state) || chat.is_some_and(|c| c.invited)
 }
 
+fn is_square_chat(chat: &Chat) -> bool {
+    chat.kind == "square" || laab_core::line::is_square_chat(&chat.id)
+}
+
 fn is_group_chat(chat: &Chat) -> bool {
-    chat.kind == "group" || chat.id.starts_with('c') || chat.id.starts_with('r')
+    chat.kind == "group"
+        || is_square_chat(chat)
+        || chat.id.starts_with('c')
+        || chat.id.starts_with('r')
 }
 
 /// Events emitted by [`ChatView`] up to [`crate::app::LaabApp`].
@@ -70,6 +78,7 @@ pub struct ChatView {
     chat_bookmarks: Vec<Bookmark>,
     bookmarks_open: bool,
     sticker_open: bool,
+    thread_panel: Option<(String, Entity<ThreadPanelView>)>,
 }
 
 impl EventEmitter<ChatViewEvent> for ChatView {}
@@ -129,6 +138,9 @@ impl ChatView {
                         c.set_reply_to(Some(message.clone()), Some(sender_name.clone()), cx);
                         c.focus(window, cx);
                     });
+                }
+                TimelineEvent::OpenThread(msg) => {
+                    this.open_thread(msg.clone(), cx);
                 }
                 TimelineEvent::Forward(msg) => {
                     cx.emit(ChatViewEvent::Forward(msg.clone()));
@@ -220,6 +232,7 @@ impl ChatView {
             chat_bookmarks: Vec::new(),
             bookmarks_open: false,
             sticker_open: false,
+            thread_panel: None,
         }
     }
 
@@ -265,6 +278,7 @@ impl ChatView {
             self.announcement_menu = None;
             self.chat_bookmarks.clear();
             self.bookmarks_open = false;
+            self.thread_panel = None;
             let is_group = chat.as_ref().is_some_and(is_group_chat);
             let is_bot = chat.as_ref().is_some_and(|c| c.kind == "bot");
             let session_state = self.service.session().state;
@@ -301,6 +315,53 @@ impl ChatView {
     }
 
     /// Updates active chat metadata without resetting the timeline.
+    fn open_thread(&mut self, root_message: Message, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.clone() else {
+            return;
+        };
+        let chat_id = chat.id.clone();
+        let initial_thread_mid = root_message.thread_mid.clone();
+        let my_mid = chat
+            .my_member_mid
+            .clone()
+            .or_else(|| self.my_mid.clone())
+            .unwrap_or_else(|| "me".into());
+        let my_name = self
+            .service
+            .session()
+            .profile
+            .map(|p| p.display_name)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "คุณ".into());
+        let service = self.service.clone();
+        let bridge = self.bridge.clone();
+        let root_id = root_message.id.clone();
+        let panel = cx.new(|cx| {
+            ThreadPanelView::new(
+                service,
+                bridge,
+                chat_id,
+                root_message,
+                initial_thread_mid,
+                my_mid,
+                my_name,
+                cx,
+            )
+        });
+        cx.subscribe(&panel, |this, _, ev: &ThreadPanelEvent, cx| match ev {
+            ThreadPanelEvent::Close => {
+                this.thread_panel = None;
+                cx.notify();
+            }
+            ThreadPanelEvent::Notice(msg) => {
+                cx.emit(ChatViewEvent::Notice(msg.clone()));
+            }
+        })
+        .detach();
+        self.thread_panel = Some((root_id, panel));
+        cx.notify();
+    }
+
     pub fn update_chat_meta(&mut self, chat: Chat, cx: &mut Context<Self>) {
         if self.active_chat_id() == Some(chat.id.as_str()) {
             let session_state = self.service.session().state;
@@ -746,24 +807,26 @@ impl ChatView {
                         },
                     ))
             })
-            .child(
-                div()
-                    .id("chat-header-calendar")
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme.subtle_accent()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(chat) = this.chat.clone() {
-                            cx.emit(ChatViewEvent::OpenCalendar(chat));
-                        }
-                    }))
-                    .child(icon(IconName::Calendar, 16.0, theme.secondary)),
-            )
+            .when(!is_square_chat(&chat), |el| {
+                el.child(
+                    div()
+                        .id("chat-header-calendar")
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(theme.subtle_accent()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(chat) = this.chat.clone() {
+                                cx.emit(ChatViewEvent::OpenCalendar(chat));
+                            }
+                        }))
+                        .child(icon(IconName::Calendar, 16.0, theme.secondary)),
+                )
+            })
             .child(
                 div()
                     .id("chat-header-info")
@@ -1037,6 +1100,18 @@ impl ChatView {
                 window.viewport_size(),
                 on_dismiss,
             ));
+        }
+        if let Some((_, ref panel)) = self.thread_panel {
+            let panel_el = panel.update(cx, |p, cx| p.render_themed(theme, cx));
+            return div()
+                .flex_1()
+                .min_w(px(MIN_DETAIL_WIDTH))
+                .h_full()
+                .flex()
+                .flex_row()
+                .child(pane)
+                .child(panel_el)
+                .into_any_element();
         }
         pane.into_any_element()
     }

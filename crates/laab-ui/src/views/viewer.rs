@@ -970,11 +970,11 @@ impl ViewerView {
             stage = stage.child(
                 div()
                     .relative()
-                    .w(px(draw_w))
-                    .h(px(draw_h))
+                    .w(px(draw_w.round()))
+                    .h(px(draw_h.round()))
                     .flex_shrink_0()
-                    .left(px(pan_x))
-                    .top(px(pan_y))
+                    .left(px(pan_x.round()))
+                    .top(px(pan_y.round()))
                     .child(
                         img(gpui::ImageSource::Render(ri))
                             .w_full()

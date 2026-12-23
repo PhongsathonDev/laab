@@ -120,6 +120,12 @@ impl Store {
             ("chats", "marked_unread", "INTEGER NOT NULL DEFAULT 0"),
             // Discord-style unread-from-message (local only; see `Chat::unread_from`).
             ("chats", "unread_from", "TEXT"),
+            // OpenChat (Square) identifiers: parent square mid and our member mid in this chat.
+            ("chats", "square_mid", "TEXT"),
+            ("chats", "my_member_mid", "TEXT"),
+            // OpenChat (Square) thread metadata on root/reply messages.
+            ("messages", "thread_mid", "TEXT"),
+            ("messages", "thread_count", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             self.add_column_if_missing(table, column, definition)?;
         }
@@ -140,6 +146,12 @@ impl Store {
                  text TEXT NOT NULL,
                  created_at REAL NOT NULL,
                  PRIMARY KEY(chat_id, message_id)
+             );
+             CREATE TABLE IF NOT EXISTS threads (
+                 thread_mid TEXT PRIMARY KEY,
+                 chat_id TEXT NOT NULL,
+                 root_message_id TEXT NOT NULL,
+                 total_count INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              -- line-rs storage: E2EE keys, refresh token, counters (JSON values).
@@ -297,7 +309,8 @@ impl Store {
                     SELECT COUNT(*) FROM messages m
                     WHERE m.chat_id = chats.id AND m.mine = 0 AND m.unsent = 0
                       AND m.created >= (SELECT created FROM messages WHERE id = chats.unread_from)
-                ) END
+                ) END,
+                my_member_mid
              FROM chats {filter} ORDER BY activity DESC"
         ))?;
         let rows = stmt.query_map(params, |r| {
@@ -317,6 +330,7 @@ impl Store {
                 marked_unread: r.get::<_, i64>(12)? != 0,
                 unread_from: r.get(13)?,
                 unread_from_count: r.get(14)?,
+                my_member_mid: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -333,6 +347,130 @@ impl Store {
         self.db
             .execute("UPDATE chats SET hidden_at=NULL WHERE id=?", [chat_id])?;
         Ok(())
+    }
+
+    pub fn set_square_meta(
+        &self,
+        chat_id: &str,
+        square_mid: Option<&str>,
+        my_member_mid: Option<&str>,
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE chats SET square_mid=COALESCE(?, square_mid), my_member_mid=COALESCE(?, my_member_mid) WHERE id=?",
+            params![square_mid, my_member_mid, chat_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn my_member_mid(&self, chat_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT my_member_mid FROM chats WHERE id=?",
+                [chat_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.is_empty()))
+    }
+
+    pub fn square_mid(&self, chat_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT square_mid FROM chats WHERE id=?",
+                [chat_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.is_empty()))
+    }
+
+    pub fn upsert_thread(
+        &self,
+        thread_mid: &str,
+        chat_id: &str,
+        root_message_id: &str,
+        total_count: Option<i64>,
+    ) -> Result<()> {
+        let count = total_count.unwrap_or(0).max(0);
+        self.db.execute(
+            "INSERT INTO threads (thread_mid, chat_id, root_message_id, total_count) VALUES (?,?,?,?)
+             ON CONFLICT(thread_mid) DO UPDATE SET
+               chat_id=CASE WHEN excluded.chat_id='' THEN threads.chat_id ELSE excluded.chat_id END,
+               root_message_id=CASE WHEN excluded.root_message_id='' THEN threads.root_message_id ELSE excluded.root_message_id END,
+               total_count=MAX(threads.total_count, excluded.total_count)",
+            params![thread_mid, chat_id, root_message_id, count],
+        )?;
+        let effective_root: String = if !root_message_id.is_empty() {
+            root_message_id.to_string()
+        } else {
+            self.db
+                .query_row(
+                    "SELECT root_message_id FROM threads WHERE thread_mid=?",
+                    [thread_mid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_default()
+        };
+        if !effective_root.is_empty() {
+            self.db.execute(
+                "UPDATE messages SET thread_mid=?, thread_count=MAX(thread_count, ?) WHERE id=?",
+                params![thread_mid, count, effective_root],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn thread_message_count(&self, thread_mid: &str) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM messages WHERE chat_id=? AND unsent=0",
+            [thread_mid],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn thread_parent(&self, thread_mid: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT chat_id, root_message_id FROM threads WHERE thread_mid=?",
+                [thread_mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn bump_thread_count(&self, thread_mid: &str, total: Option<i64>) -> Result<Option<String>> {
+        let row: Option<(String, String, i64)> = self
+            .db
+            .query_row(
+                "SELECT chat_id, root_message_id, total_count FROM threads WHERE thread_mid=?",
+                [thread_mid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((chat_id, root_id, current)) = row else {
+            return Ok(None);
+        };
+        let next = match total {
+            Some(t) => current.max(t),
+            None => current + 1,
+        };
+        self.db.execute(
+            "UPDATE threads SET total_count=? WHERE thread_mid=?",
+            params![next, thread_mid],
+        )?;
+        if !root_id.is_empty() {
+            self.db.execute(
+                "UPDATE messages SET thread_mid=?, thread_count=MAX(thread_count, ?) WHERE id=?",
+                params![thread_mid, next, root_id],
+            )?;
+        }
+        Ok(Some(chat_id))
     }
 
     /// Remove one message from this device only (LINE's "ลบ").
@@ -712,8 +850,8 @@ impl Store {
             };
             tx.execute(
                 "INSERT INTO messages(id,chat_id,body,file_name,file_path,image_path,content_type,created,mine,sender_id,sticker_id,mentions,
-                    sticker_package,sticker_version,metadata,raw,reply_to,unsent,edited,file_size,duration_ms,undecrypted)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    sticker_package,sticker_version,metadata,raw,reply_to,unsent,edited,file_size,duration_ms,undecrypted,thread_mid,thread_count)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(id) DO UPDATE SET chat_id=excluded.chat_id,
                     -- A copy that failed to decrypt never blanks text decrypted before.
                     body=CASE WHEN excluded.undecrypted=1 AND messages.undecrypted=0 THEN messages.body ELSE excluded.body END,
@@ -725,11 +863,13 @@ impl Store {
                     sticker_version=COALESCE(excluded.sticker_version,messages.sticker_version), metadata=COALESCE(excluded.metadata,messages.metadata),
                     raw=COALESCE(excluded.raw,messages.raw), reply_to=COALESCE(excluded.reply_to,messages.reply_to),
                     unsent=MAX(excluded.unsent,messages.unsent), edited=MAX(excluded.edited,messages.edited),
-                    file_size=COALESCE(excluded.file_size,messages.file_size), duration_ms=COALESCE(excluded.duration_ms,messages.duration_ms)",
+                    file_size=COALESCE(excluded.file_size,messages.file_size), duration_ms=COALESCE(excluded.duration_ms,messages.duration_ms),
+                    thread_mid=COALESCE(excluded.thread_mid,messages.thread_mid),
+                    thread_count=MAX(messages.thread_count,excluded.thread_count)",
                 params![
                     m.id, m.chat_id, m.text, file_name, m.file_path, m.image_path, m.content_type, m.created_time, m.mine as i64,
                     m.sender_id, m.sticker_id, mentions, m.sticker_package, m.sticker_version, metadata, m.raw, m.reply_to,
-                    m.unsent, m.edited as i64, m.file_size, m.duration_ms, m.undecrypted as i64
+                    m.unsent, m.edited as i64, m.file_size, m.duration_ms, m.undecrypted as i64, m.thread_mid, m.thread_count
                 ],
             )?;
             // Once unsent, a stale history copy must never bring the text back.
@@ -774,7 +914,7 @@ impl Store {
     }
 
     const MESSAGE_COLUMNS: &'static str = "id,chat_id,body,file_name,file_path,image_path,content_type,created,mine,sender_id,sticker_id,mentions,
-        sticker_package,sticker_version,metadata,reply_to,unsent,edited,file_size,duration_ms,undecrypted";
+        sticker_package,sticker_version,metadata,reply_to,unsent,edited,file_size,duration_ms,undecrypted,thread_mid,thread_count";
 
     fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         let mentions: Option<String> = r.get(11)?;
@@ -808,6 +948,8 @@ impl Store {
             file_size: r.get(18)?,
             duration_ms: r.get(19)?,
             undecrypted: r.get::<_, i64>(20)? != 0,
+            thread_mid: r.get(21)?,
+            thread_count: r.get(22)?,
             ..Default::default()
         })
     }
@@ -1947,6 +2089,60 @@ mod tests {
         let b = s.user("b_shop").unwrap().unwrap();
         assert_eq!(b.kind, "bot");
         assert!(s.user("u_missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn square_meta_persists_across_chat_upserts() {
+        let mut s = Store::memory().unwrap();
+        let mut c = chat("m1", "OpenChat");
+        c.kind = "square".into();
+        s.upsert_chats(&[c.clone()]).unwrap();
+        s.set_square_meta("m1", Some("s1"), Some("p-me")).unwrap();
+        assert_eq!(s.square_mid("m1").unwrap().as_deref(), Some("s1"));
+        assert_eq!(s.my_member_mid("m1").unwrap().as_deref(), Some("p-me"));
+        assert_eq!(s.chat("m1").unwrap().unwrap().my_member_mid.as_deref(), Some("p-me"));
+
+        c.name = "Renamed".into();
+        s.upsert_chats(&[c]).unwrap();
+        let after = s.chats().unwrap().into_iter().find(|x| x.id == "m1").unwrap();
+        assert_eq!(after.name, "Renamed");
+        assert_eq!(after.my_member_mid.as_deref(), Some("p-me"));
+        assert_eq!(s.square_mid("m1").unwrap().as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn threads_stay_isolated_and_update_root_count() {
+        let mut s = Store::memory().unwrap();
+        let mut c = chat("m1", "OpenChat");
+        c.kind = "square".into();
+        s.upsert_chats(&[c]).unwrap();
+        s.upsert_messages(&[msg("root-1", "m1", "root text", 1.0)]).unwrap();
+
+        s.upsert_thread("t1", "m1", "root-1", Some(1)).unwrap();
+        assert_eq!(
+            s.thread_parent("t1").unwrap(),
+            Some(("m1".to_string(), "root-1".to_string()))
+        );
+        let mut reply = msg("rep-1", "t1", "first reply", 2.0);
+        reply.thread_mid = Some("t1".into());
+        s.upsert_messages(&[reply]).unwrap();
+
+        assert_eq!(s.messages("m1", 10).unwrap().len(), 1);
+        assert_eq!(s.messages("t1", 10).unwrap().len(), 1);
+        assert_eq!(s.messages("t1", 10).unwrap()[0].thread_mid.as_deref(), Some("t1"));
+
+        let root = s.message("root-1").unwrap().unwrap();
+        assert_eq!(root.thread_mid.as_deref(), Some("t1"));
+        assert_eq!(root.thread_count, 1);
+
+        assert_eq!(s.bump_thread_count("t1", None).unwrap().as_deref(), Some("m1"));
+        assert_eq!(s.message("root-1").unwrap().unwrap().thread_count, 2);
+        assert_eq!(s.bump_thread_count("t1", Some(5)).unwrap().as_deref(), Some("m1"));
+        assert_eq!(s.message("root-1").unwrap().unwrap().thread_count, 5);
+
+        s.upsert_thread("t1", "m1", "", Some(7)).unwrap();
+        assert_eq!(s.message("root-1").unwrap().unwrap().thread_count, 7);
+        assert_eq!(s.thread_message_count("t1").unwrap(), 1);
     }
 
 }

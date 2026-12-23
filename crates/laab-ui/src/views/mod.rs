@@ -13,5 +13,6 @@ pub mod profile_sheet;
 pub mod rail;
 pub mod search_palette;
 pub mod sticker_panel;
+pub mod thread_panel;
 pub mod timeline;
 pub mod viewer;

@@ -234,10 +234,13 @@ impl GroupSheetView {
             self.members = store.members(&chat_id).unwrap_or_default();
             self.invitees = store.invitees(&chat_id).unwrap_or_default();
         }
-        if self.service.state.demo {
-            self.loading = false;
-            cx.notify();
-            return;
+        if self.service.state.demo || laab_core::line::is_square_chat(&chat_id) {
+            self.invitees.clear();
+            if self.service.state.demo {
+                self.loading = false;
+                cx.notify();
+                return;
+            }
         }
         self.loading = self.members.is_empty();
         cx.notify();
@@ -898,6 +901,8 @@ impl GroupSheetView {
                     .into_any_element()
             }
             GroupSheetMode::Members(chat) => {
+                let is_square =
+                    chat.kind == "square" || laab_core::line::is_square_chat(&chat.id);
                 let next_name = self.name_input.read(cx).text().to_string();
                 let renamed = can_rename_group(&chat.name, &next_name) && !self.busy;
                 let me = self.service.session().profile;
@@ -923,22 +928,25 @@ impl GroupSheetView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.secondary)
                             .child(format!("สมาชิก {total_members}"))
-                            .child(
-                                div()
-                                    .id("group-invite-btn")
-                                    .cursor_pointer()
-                                    .text_color(theme.line_green)
-                                    .hover(|s| s.opacity(0.85))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.inviting = true;
-                                        this.picked.clear();
-                                        this.search_input.update(cx, |i, cx| i.clear(window, cx));
-                                        let fh = this.search_input.focus_handle(cx);
-                                        window.focus(&fh, cx);
-                                        cx.notify();
-                                    }))
-                                    .child("+ เชิญ"),
-                            ),
+                            .when(!is_square, |el| {
+                                el.child(
+                                    div()
+                                        .id("group-invite-btn")
+                                        .cursor_pointer()
+                                        .text_color(theme.line_green)
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.inviting = true;
+                                            this.picked.clear();
+                                            this.search_input
+                                                .update(cx, |i, cx| i.clear(window, cx));
+                                            let fh = this.search_input.focus_handle(cx);
+                                            window.focus(&fh, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("+ เชิญ"),
+                                )
+                            }),
                     );
 
                 if self.loading {
@@ -1013,26 +1021,28 @@ impl GroupSheetView {
                                     .text_color(theme.primary)
                                     .child(m.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .id(("group-member-remove", idx))
-                                    .h(px(26.0))
-                                    .px(px(10.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.field)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.badge_red)
-                                    .hover(|s| s.opacity(0.85))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.confirm_remove = Some(rm_m.clone());
-                                        cx.notify();
-                                    }))
-                                    .child("ลบ"),
-                            ),
+                            .when(!is_square, |el| {
+                                el.child(
+                                    div()
+                                        .id(("group-member-remove", idx))
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.field)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.badge_red)
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.confirm_remove = Some(rm_m.clone());
+                                            cx.notify();
+                                        }))
+                                        .child("ลบ"),
+                                )
+                            }),
                     );
                 }
 
@@ -1110,36 +1120,38 @@ impl GroupSheetView {
                                 theme,
                                 cx,
                             ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(36.0))
-                                    .px(px(10.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.field)
-                                    .flex()
-                                    .items_center()
-                                    .child(self.name_input.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id("group-rename-save")
-                                    .h(px(36.0))
-                                    .px(px(14.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.line_green)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .when(!renamed, |el| el.opacity(0.45))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.do_rename(cx);
-                                    }))
-                                    .child("บันทึก"),
-                            ),
+                            .when(!is_square, |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(36.0))
+                                        .px(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.field)
+                                        .flex()
+                                        .items_center()
+                                        .child(self.name_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id("group-rename-save")
+                                        .h(px(36.0))
+                                        .px(px(14.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.line_green)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .when(!renamed, |el| el.opacity(0.45))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.do_rename(cx);
+                                        }))
+                                        .child("บันทึก"),
+                                )
+                            }),
                     )
                     .child(
                         div()

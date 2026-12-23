@@ -438,7 +438,31 @@ async fn avatar(state: &AppState, mid: &str, picture: Option<String>) -> Result<
     if state.demo {
         return Err(anyhow!("demo"));
     }
-    let data = if !picture.is_empty() {
+    let data = if mid.starts_with('m') || mid.starts_with('p') {
+        if picture.is_empty() {
+            return Err(anyhow!("no square avatar"));
+        }
+        let trimmed = picture.trim_start_matches('/');
+        match fetch_preview(&format!("{PROFILE_CDN}/{trimmed}")).await {
+            Ok(d) => d,
+            Err(_) => {
+                let line = state.line().await.ok_or_else(|| anyhow!("not_logged_in"))?;
+                let obs = line.client.base.obs();
+                let obs_path = if mid.starts_with('m') { "g2/group" } else { "g2/member" };
+                match obs
+                    .download_object_for_service(obs_path, &format!("{trimmed}/preview"), vec![])
+                    .await
+                {
+                    Ok(d) if !d.is_empty() => d.to_vec(),
+                    _ => obs
+                        .download_object_for_service(obs_path, trimmed, vec![])
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?
+                        .to_vec(),
+                }
+            }
+        }
+    } else if !picture.is_empty() {
         let p = if picture.starts_with('/') {
             picture
         } else {
@@ -506,10 +530,12 @@ fn cached_media(dir: &Path, id: &str, preview: bool) -> Option<PathBuf> {
     if !preview {
         return full;
     }
-    [thumb_jpg, thumb]
-        .into_iter()
-        .find(|p| p.exists())
-        .or_else(|| full.filter(|p| !is_video(p)))
+    // Prefer an already-downloaded full image over a low-res preview thumbnail
+    // so chat bubbles stay sharp without extra network traffic.
+    if let Some(full_photo) = full.filter(|p| !is_video(p)) {
+        return Some(full_photo);
+    }
+    [thumb_jpg, thumb].into_iter().find(|p| p.exists())
 }
 
 async fn message_media(
@@ -530,10 +556,19 @@ async fn message_media(
     // thumbnail is the `ud-preview` the sender uploaded; line-rs never
     // downloads a whole video for it.
     let mut file = crate::vault::Writer::create(&target)?;
-    line.talk_message(id)
-        .download_to(preview, &mut file)
-        .await
-        .map_err(crate::line::media_error)?;
+    if crate::line::is_square_chat(chat) {
+        line.client
+            .base
+            .obs()
+            .download_message_data_to(id, preview, true, &mut file)
+            .await
+            .map_err(crate::line::media_error)?;
+    } else {
+        line.talk_message(id)
+            .download_to(preview, &mut file)
+            .await
+            .map_err(crate::line::media_error)?;
+    }
     let video = sniff_mime(file.head(), Path::new("")) == "video/mp4";
     if preview && video {
         // Not a thumbnail: keep it as the full file.
@@ -582,8 +617,8 @@ async fn sticker(state: &AppState, id: &str, anim: bool) -> Result<PathBuf> {
         return Err(anyhow!("demo"));
     }
     for url in [
-        format!("{STICKER_CDN}/sticker/{id}/android/sticker.png"),
         format!("{STICKER_CDN}/sticker/{id}/iPhone/sticker@2x.png"),
+        format!("{STICKER_CDN}/sticker/{id}/android/sticker.png"),
         format!("{STICKER_CDN}/sticker/{id}/ANDROID/sticker.png"),
     ] {
         if let Ok(data) = fetch(&url).await {
@@ -734,10 +769,19 @@ pub async fn download_file(
     crate::line::ensure_media_message(state, &line, chat, id).await?;
     let dir = state.paths.media();
     let mut file = crate::vault::Writer::create(&dir.join(format!("{}.download", safe_name(id))))?;
-    line.talk_message(id)
-        .download_to(false, &mut file)
-        .await
-        .map_err(crate::line::media_error)?;
+    if crate::line::is_square_chat(chat) {
+        line.client
+            .base
+            .obs()
+            .download_message_data_to(id, false, true, &mut file)
+            .await
+            .map_err(crate::line::media_error)?;
+    } else {
+        line.talk_message(id)
+            .download_to(false, &mut file)
+            .await
+            .map_err(crate::line::media_error)?;
+    }
     if file.is_empty() {
         return Err(anyhow!("download_failed: empty file"));
     }

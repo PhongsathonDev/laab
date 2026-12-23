@@ -326,7 +326,31 @@ impl LaabService {
         let Some(l) = self.state.line().await else {
             return Ok(());
         };
-        let result = if chat_id.starts_with('u') {
+        let result = if line::is_square_chat(chat_id) {
+            match l
+                .client
+                .base
+                .square()
+                .call("getSquareChat", line_rs::tv!({"request": {"squareChatMid": chat_id}}))
+                .await
+            {
+                Ok(res) => {
+                    let mut member = res["squareChatMember"].clone();
+                    member.insert("notificationForMessage", !muted);
+                    let mut req = line_rs::tv!({"updatedAttrs": ["NOTIFICATION_MESSAGE"]});
+                    req.insert("chatMember", member);
+                    let mut args = line_rs::thrift::Value::object();
+                    args.insert("request", req);
+                    l.client
+                        .base
+                        .square()
+                        .update_square_chat_member(args)
+                        .await
+                        .map(|_| ())
+                }
+                Err(e) => Err(e),
+            }
+        } else if chat_id.starts_with('u') {
             match l
                 .client
                 .base
@@ -515,14 +539,33 @@ impl LaabService {
             input = input.req_seq(seq);
         }
         input = input.silent(silent);
-        let sent = l
-            .client
-            .send_message(chat_id, input)
-            .await
-            .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentText, e)))?;
-        usage::hit(usage::Action::SentText);
-        let mut m = convert::message_from_json(&line::message_json(&sent.raw), &l.me, true)
-            .unwrap_or_else(|| local_message(&self.state, chat_id, text, mentions.clone()));
+        let mut m = if line::is_square_chat(chat_id) {
+            let my_member_mid = line::resolve_my_member_mid(&self.state, &l, chat_id).await;
+            let sent = l
+                .client
+                .send_square_message(chat_id, input)
+                .await
+                .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentText, e)))?;
+            usage::hit(usage::Action::SentText);
+            let raw_msg = sent["createdSquareMessage"].get("message").unwrap_or(&sent);
+            line::square_message_from_value(raw_msg, chat_id, my_member_mid.as_deref())
+                .unwrap_or_else(|| {
+                    let mut lm = local_message(&self.state, chat_id, text, mentions.clone());
+                    if let Some(me) = my_member_mid {
+                        lm.sender_id = Some(me);
+                    }
+                    lm
+                })
+        } else {
+            let sent = l
+                .client
+                .send_message(chat_id, input)
+                .await
+                .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentText, e)))?;
+            usage::hit(usage::Action::SentText);
+            convert::message_from_json(&line::message_json(&sent.raw), &l.me, true)
+                .unwrap_or_else(|| local_message(&self.state, chat_id, text, mentions.clone()))
+        };
         m.chat_id = chat_id.to_string();
         m.mine = true;
         if m.text.is_empty() {
@@ -553,10 +596,19 @@ impl LaabService {
             .ok_or_else(|| anyhow!("not_logged_in"))?;
         let file_name = name.filter(|n| !n.is_empty()).unwrap_or("paste.png");
         self.state.status(format!("กำลังส่ง {file_name}"));
-        l.chat(chat_id)
-            .send_image(data, Some(file_name))
-            .await
-            .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentFile, e)))?;
+        if line::is_square_chat(chat_id) {
+            l.client
+                .base
+                .obs()
+                .upload_obj_talk(chat_id, ObjType::Image, ObsFile::new(data).name(file_name), None, None)
+                .await
+                .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentFile, e)))?;
+        } else {
+            l.chat(chat_id)
+                .send_image(data, Some(file_name))
+                .await
+                .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentFile, e)))?;
+        }
         usage::hit(usage::Action::SentFile);
         self.state.status("เชื่อม LINE แล้ว");
         let _ = line::fetch_history(&self.state, chat_id).await;
@@ -573,6 +625,31 @@ impl LaabService {
             .line()
             .await
             .ok_or_else(|| anyhow!("not_logged_in"))?;
+        if line::is_square_chat(chat_id) {
+            let p = std::path::Path::new(path);
+            let name = file_name(path).to_string();
+            let kind = file_kind(path);
+            if let Ok(meta) = tokio::fs::metadata(p).await
+                && line_rs::obs::check_media_size(kind, meta.len() as usize).is_err()
+            {
+                bail!("{name}: {}", too_large(kind));
+            }
+            let data = tokio::fs::read(p).await.map_err(|e| anyhow!("เปิด {name} ไม่ได้: {e}"))?;
+            let duration_ms = match kind {
+                ObjType::Video => crate::probe::video(p).await.duration_ms,
+                ObjType::Audio => crate::probe::audio(p).await.duration_ms,
+                _ => None,
+            };
+            l.client
+                .base
+                .obs()
+                .upload_obj_talk(chat_id, kind, ObsFile::new(data).name(name.clone()), None, duration_ms)
+                .await
+                .map_err(|e| anyhow!("ส่ง {name} ไม่สำเร็จ: {}", send_failed(&self.state, usage::Action::SentFile, e)))?;
+            usage::hit(usage::Action::SentFile);
+            let _ = line::fetch_history(&self.state, chat_id).await;
+            return Ok(());
+        }
         let f = prepare_file(&self.state, path, silent).await?;
         let res = l.chat(chat_id).send_media_with(f.kind, f.file, f.opts).await;
         sent_result(&self.state, &f.name, f.kind, res)?;
@@ -594,20 +671,36 @@ impl LaabService {
         let input = MessageInput::sticker(&sticker.package_id, &sticker.sticker_id, &version)
             .e2ee(false)
             .silent(silent);
-        let sent = l.client.send_message(chat_id, input).await.map_err(|e| {
-            let owned = e.error_code() != Some(line_rs::ErrorCode::UserNotStickerOwner);
-            let text = send_failed(&self.state, usage::Action::SentSticker, e);
-            if owned {
-                anyhow!(text)
-            } else {
-                anyhow!("sticker_not_owned")
-            }
-        })?;
-        usage::hit(usage::Action::SentSticker);
-        remember_sticker(&self.state, &sticker);
-        if let Some(mut m) =
+        let sent_msg = if line::is_square_chat(chat_id) {
+            let my_member_mid = line::resolve_my_member_mid(&self.state, &l, chat_id).await;
+            let sent = l.client.send_square_message(chat_id, input).await.map_err(|e| {
+                let owned = e.error_code() != Some(line_rs::ErrorCode::UserNotStickerOwner);
+                let text = send_failed(&self.state, usage::Action::SentSticker, e);
+                if owned {
+                    anyhow!(text)
+                } else {
+                    anyhow!("sticker_not_owned")
+                }
+            })?;
+            usage::hit(usage::Action::SentSticker);
+            remember_sticker(&self.state, &sticker);
+            let raw_msg = sent["createdSquareMessage"].get("message").unwrap_or(&sent);
+            line::square_message_from_value(raw_msg, chat_id, my_member_mid.as_deref())
+        } else {
+            let sent = l.client.send_message(chat_id, input).await.map_err(|e| {
+                let owned = e.error_code() != Some(line_rs::ErrorCode::UserNotStickerOwner);
+                let text = send_failed(&self.state, usage::Action::SentSticker, e);
+                if owned {
+                    anyhow!(text)
+                } else {
+                    anyhow!("sticker_not_owned")
+                }
+            })?;
+            usage::hit(usage::Action::SentSticker);
+            remember_sticker(&self.state, &sticker);
             convert::message_from_json(&line::message_json(&sent.raw), &l.me, true)
-        {
+        };
+        if let Some(mut m) = sent_msg {
             m.chat_id = chat_id.to_string();
             m.mine = true;
             m.content_type = "STICKER".into();
@@ -628,6 +721,28 @@ impl LaabService {
         let metadata = input.content_metadata.clone();
         let mut m = if self.state.demo {
             local_message(&self.state, chat_id, &text, Vec::new())
+        } else if line::is_square_chat(chat_id) {
+            let l = self
+                .state
+                .line()
+                .await
+                .ok_or_else(|| anyhow!("not_logged_in"))?;
+            let my_member_mid = line::resolve_my_member_mid(&self.state, &l, chat_id).await;
+            let sent = l
+                .client
+                .send_square_message(chat_id, input)
+                .await
+                .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentText, e)))?;
+            usage::hit(usage::Action::SentText);
+            let raw_msg = sent["createdSquareMessage"].get("message").unwrap_or(&sent);
+            line::square_message_from_value(raw_msg, chat_id, my_member_mid.as_deref())
+                .unwrap_or_else(|| {
+                    let mut lm = local_message(&self.state, chat_id, &text, Vec::new());
+                    if let Some(me) = my_member_mid {
+                        lm.sender_id = Some(me);
+                    }
+                    lm
+                })
         } else {
             let l = self
                 .state
@@ -694,6 +809,151 @@ impl LaabService {
         Ok(())
     }
 
+    /// Resolves (or fetches) the `threadMid` for a root message and loads its replies.
+    pub async fn open_thread(
+        &self,
+        chat_id: &str,
+        root_message_id: &str,
+        thread_mid: Option<String>,
+    ) -> Result<String> {
+        if self.state.demo {
+            let tid = thread_mid.unwrap_or_else(|| format!("t_demo_{root_message_id}"));
+            let _ = self
+                .state
+                .store()
+                .upsert_thread(&tid, chat_id, root_message_id, None);
+            self.state.messages_changed(chat_id);
+            return Ok(tid);
+        }
+        line::open_thread(&self.state, chat_id, root_message_id, thread_mid).await
+    }
+
+    /// Sends a text message inside an OpenChat thread.
+    pub async fn send_thread_text(
+        &self,
+        chat_id: &str,
+        thread_mid: &str,
+        text: &str,
+        mentions: Vec<MentionSpan>,
+        reply_to: Option<String>,
+    ) -> Result<Message> {
+        if self.state.demo {
+            let mut m = local_message(&self.state, thread_mid, text, mentions);
+            m.reply_to = reply_to;
+            m.thread_mid = Some(thread_mid.to_string());
+            let mut store = self.state.store();
+            let _ = store.upsert_messages(std::slice::from_ref(&m));
+            let _ = store.bump_thread_count(thread_mid, None);
+            drop(store);
+            self.state.messages_changed(thread_mid);
+            self.state.messages_changed(chat_id);
+            return Ok(m);
+        }
+        let l = self
+            .state
+            .line()
+            .await
+            .ok_or_else(|| anyhow!("not_logged_in"))?;
+        let my_member_mid = line::resolve_my_member_mid(&self.state, &l, chat_id).await;
+        let seq = l.client.base.get_reqseq("sq").await?;
+        let mut message = line_rs::tv!({
+            "to": chat_id,
+            "text": text,
+            "contentType": "NONE",
+            "toType": "SQUARE_THREAD",
+        });
+        let mut meta = line_rs::thrift::Map::new();
+        if let Some(m) = convert::mention_metadata(&mentions) {
+            meta.insert("MENTION".into(), line_rs::thrift::Value::String(m));
+        }
+        if !meta.is_empty() {
+            message.insert("contentMetadata", line_rs::thrift::Value::Struct(meta));
+        }
+        if let Some(ref rel) = reply_to {
+            message.insert("relatedMessageId", rel.clone());
+            message.insert("relatedMessageServiceCode", "SQUARE");
+            message.insert("messageRelationType", "REPLY");
+        }
+        let mut thread_message = line_rs::thrift::Value::object();
+        thread_message.insert("message", message);
+        let mut req = line_rs::tv!({
+            "reqSeq": seq,
+            "chatMid": chat_id,
+            "threadMid": thread_mid,
+        });
+        req.insert("threadMessage", thread_message);
+        let mut args = line_rs::thrift::Value::object();
+        args.insert("request", req);
+        let sent = l
+            .client
+            .base
+            .square()
+            .send_square_thread_message(args)
+            .await
+            .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentText, e)))?;
+        usage::hit(usage::Action::SentText);
+        let raw_msg = sent["createdThreadMessage"].get("message").unwrap_or(&sent);
+        let mut m = line::square_message_from_value(raw_msg, thread_mid, my_member_mid.as_deref())
+            .unwrap_or_else(|| {
+                let mut lm = local_message(&self.state, thread_mid, text, mentions.clone());
+                if let Some(me) = my_member_mid {
+                    lm.sender_id = Some(me);
+                }
+                lm
+            });
+        m.chat_id = thread_mid.to_string();
+        m.thread_mid = Some(thread_mid.to_string());
+        m.mine = true;
+        if m.text.is_empty() {
+            m.text = text.to_string();
+        }
+        if m.mentions.is_empty() {
+            m.mentions = mentions;
+        }
+        if m.reply_to.is_none() {
+            m.reply_to = reply_to;
+        }
+        if m.created_time <= 0.0 {
+            m.created_time = now_ms();
+        }
+        {
+            let mut store = self.state.store();
+            let _ = store.upsert_messages(std::slice::from_ref(&m));
+            let _ = store.bump_thread_count(thread_mid, None);
+        }
+        self.state.messages_changed(thread_mid);
+        self.state.messages_changed(chat_id);
+        Ok(m)
+    }
+
+    /// Marks an OpenChat thread as read up to `message_id`.
+    pub async fn mark_thread_read(
+        &self,
+        chat_id: &str,
+        thread_mid: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        if self.state.demo {
+            return Ok(());
+        }
+        let Some(l) = self.state.line().await else {
+            return Ok(());
+        };
+        let _ = l
+            .client
+            .base
+            .square()
+            .mark_as_read(line_rs::tv!({
+                "request": {
+                    "squareChatMid": chat_id,
+                    "threadMid": thread_mid,
+                    "messageId": message_id,
+                }
+            }))
+            .await;
+        Ok(())
+    }
+
     /// Sets (`Some`) or removes (`None`) the current user's reaction.
     pub async fn react(
         &self,
@@ -702,7 +962,29 @@ impl LaabService {
         reaction: Option<&str>,
     ) -> Result<()> {
         usage::hit(usage::Action::Reacted);
-        let me = self.state.my_mid();
+        let is_thread = line::is_square_thread(chat_id);
+        let is_square = line::is_square_chat(chat_id);
+        let parent_chat_id = if is_thread {
+            self.state
+                .store()
+                .thread_parent(chat_id)
+                .ok()
+                .flatten()
+                .map(|(p, _)| p)
+        } else {
+            None
+        };
+        let square_chat_mid = parent_chat_id.as_deref().unwrap_or(chat_id).to_string();
+        let me = if is_square {
+            self.state
+                .store()
+                .my_member_mid(&square_chat_mid)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.state.my_mid())
+        } else {
+            self.state.my_mid()
+        };
         let previous = self
             .state
             .store()
@@ -735,6 +1017,31 @@ impl LaabService {
             if !reads::is_numeric_id(message_id) {
                 bail!("bad_message_id");
             }
+            if is_square {
+                let reaction_type = match kind {
+                    Some(k) => k as i64,
+                    None => ReactionType::Undo as i64,
+                };
+                let mut req = line_rs::tv!({
+                    "reqSeq": 0,
+                    "squareChatMid": square_chat_mid,
+                    "messageId": message_id,
+                    "reactionType": reaction_type,
+                });
+                if is_thread {
+                    req.insert("threadMid", chat_id);
+                }
+                let mut args = line_rs::thrift::Value::object();
+                args.insert("request", req);
+                return l
+                    .client
+                    .base
+                    .square()
+                    .react_to_message(args)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| anyhow!("{e}"));
+            }
             let msg = l.talk_message(message_id);
             match kind {
                 Some(k) => msg.react(k).await.map_err(|e| anyhow!("{e}")),
@@ -746,7 +1053,6 @@ impl LaabService {
             line::apply_reaction(&self.state, message_id, &me, previous.as_deref());
             bail!("ส่ง reaction ไม่สำเร็จ: {e}");
         }
-        let _ = chat_id;
         Ok(())
     }
 
@@ -963,7 +1269,16 @@ async fn acknowledge(state: &Arc<AppState>, chat_id: &str) {
         .ok()
         .and_then(|mut m| m.pop());
     if let Some(last) = last {
-        let _ = l.chat(chat_id).mark_as_read(&last.id).await;
+        if line::is_square_chat(chat_id) {
+            let _ = l
+                .client
+                .base
+                .square()
+                .mark_as_read(line_rs::tv!({"request": {"squareChatMid": chat_id, "messageId": last.id}}))
+                .await;
+        } else {
+            let _ = l.chat(chat_id).mark_as_read(&last.id).await;
+        }
     }
 }
 

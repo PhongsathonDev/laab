@@ -591,6 +591,9 @@ pub type FileOpenCallback = Rc<dyn Fn(Message, bool, &mut Window, &mut App)>;
 /// Shared UI callback for opening a message context menu at a window position.
 pub type MessageMenuCallback = Rc<dyn Fn(Message, Point<Pixels>, &mut Window, &mut App)>;
 
+/// Shared UI callback for opening an OpenChat thread panel for a root message.
+pub type OpenThreadCallback = Rc<dyn Fn(Message, &mut Window, &mut App)>;
+
 /// Callbacks for interactive elements inside a message row.
 #[derive(Clone)]
 pub struct RowCallbacks {
@@ -604,6 +607,7 @@ pub struct RowCallbacks {
     pub on_audio_toggle: AudioToggleCallback,
     pub on_flex_action: FlexActionCallback,
     pub on_focus_message: StringCallback,
+    pub on_open_thread: OpenThreadCallback,
 }
 
 /// Context passed when rendering a single [`TimelineRow`].
@@ -940,18 +944,18 @@ fn render_media_image(m: &Message, ctx: &RowRenderContext<'_>, cx: &mut App) -> 
     let theme = ctx.theme;
     let msg_id = m.id.clone();
     let on_open = ctx.callbacks.on_open_viewer.clone();
-    let body: AnyElement = if let Some(render_image) = image_cache::get_message_image(m, false, cx)
+    let body: AnyElement = if let Some(render_image) = image_cache::get_message_bubble_image(m, cx)
     {
         let sz = render_image.size(0);
         let (w, h) = fit_media_bubble_size(
             sz.width.0 as f32,
             sz.height.0 as f32,
-            260.0,
-            280.0,
+            340.0,
+            380.0,
         );
         img(ImageSource::Render(render_image))
-            .w(px(w))
-            .h(px(h))
+            .w(px(w.round()))
+            .h(px(h.round()))
             .object_fit(ObjectFit::Contain)
             .rounded(px(4.0))
             .bg(theme.incoming)
@@ -1560,7 +1564,7 @@ fn render_photo_group_row(
             let p_ctx = p.clone();
             let on_open = ctx.callbacks.on_open_viewer.clone();
             let on_menu = ctx.callbacks.on_context_menu.clone();
-            let cell = match image_cache::get_message_image(p, false, cx) {
+            let cell = match image_cache::get_message_bubble_image(p, cx) {
                 Some(ri) => img(ImageSource::Render(ri))
                     .w(px(300.0))
                     .h(px(150.0))
@@ -1599,7 +1603,7 @@ fn render_photo_group_row(
                 let p_ctx = p.clone();
                 let on_open = ctx.callbacks.on_open_viewer.clone();
                 let on_menu = ctx.callbacks.on_context_menu.clone();
-                let cell = match image_cache::get_message_image(p, false, cx) {
+                let cell = match image_cache::get_message_bubble_image(p, cx) {
                     Some(ri) => img(ImageSource::Render(ri))
                         .w(px(149.0))
                         .h(px(149.0))
@@ -1902,17 +1906,53 @@ fn render_message_row(
         cx,
     );
 
-    let bubble_stack: AnyElement = if let Some(rx_el) = reaction_el {
-        div()
+    let thread_pill: Option<AnyElement> = if (m.thread_count > 0 || m.thread_mid.is_some())
+        && m.chat_id.starts_with('m')
+    {
+        let label = if m.thread_count > 0 {
+            format!("{} ข้อความในเธรด ›", m.thread_count)
+        } else {
+            "ดูเธรด ›".to_string()
+        };
+        let root_msg = m.clone();
+        let on_thread = ctx.callbacks.on_open_thread.clone();
+        Some(
+            div()
+                .id(format!("thread-pill-{}", m.id))
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(theme.field)
+                .text_size(px(11.5))
+                .text_color(theme.line_green)
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .on_click(move |_, window, cx| {
+                    on_thread(root_msg.clone(), window, cx);
+                })
+                .child(label)
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    let bubble_stack: AnyElement = if reaction_el.is_some() || thread_pill.is_some() {
+        let mut stack = div()
             .flex()
             .flex_col()
             .min_w_0()
             .gap(px(2.0))
             .when(m.mine, |el| el.items_end())
             .when(!m.mine, |el| el.items_start())
-            .child(bubble)
-            .child(rx_el)
-            .into_any_element()
+            .child(bubble);
+        if let Some(rx_el) = reaction_el {
+            stack = stack.child(rx_el);
+        }
+        if let Some(tp_el) = thread_pill {
+            stack = stack.child(tp_el);
+        }
+        stack.into_any_element()
     } else {
         bubble
     };

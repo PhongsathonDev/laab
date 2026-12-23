@@ -13,7 +13,7 @@ fn i64_is_zero(n: &i64) -> bool {
 pub struct Chat {
     pub id: String,
     pub name: String,
-    /// `dm`, `group` or `bot`.
+    /// `dm`, `group`, `bot`, or `square`.
     pub kind: String,
     pub preview: String,
     /// Milliseconds.
@@ -43,6 +43,9 @@ pub struct Chat {
     /// friend, and not accepted yet.
     #[serde(default)]
     pub request: bool,
+    /// Our `squareMemberMid` inside an OpenChat room (used to identify our own reactions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_member_mid: Option<String>,
 }
 
 /// A friend or an official account the user added.
@@ -126,6 +129,12 @@ pub struct Message {
     /// shows it as a Letter Sealing message it couldn't open.
     #[serde(default)]
     pub undecrypted: bool,
+    /// OpenChat thread id (`t...`), if this message is a thread root or lives inside a thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_mid: Option<String>,
+    /// Number of replies in the thread attached to this root message.
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub thread_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
