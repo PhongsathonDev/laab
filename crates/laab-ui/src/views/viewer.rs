@@ -197,6 +197,33 @@ fn rotated_render_image(base: &Arc<RenderImage>, quarter_turns: u8) -> Arc<Rende
     Arc::new(RenderImage::new([Frame::new(buf)]))
 }
 
+/// Strips path separators, traversal sequences, and Windows-forbidden characters
+/// so untrusted sender filenames can never escape the target temp directory.
+pub fn sanitize_file_name(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.trim().is_empty() && *seg != "." && *seg != "..")
+        .unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "file".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Chooses a friendly filename for the Save As dialog.
 pub fn suggested_save_name(item: &ViewerItem) -> String {
     if let Some(name) = item
@@ -205,7 +232,7 @@ pub fn suggested_save_name(item: &ViewerItem) -> String {
         .map(str::trim)
         .filter(|n| !n.is_empty())
     {
-        return name.to_string();
+        return sanitize_file_name(name);
     }
     if let Some(path) = item.image_path.as_deref().filter(|p| !p.is_empty())
         && let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str())
@@ -1510,5 +1537,15 @@ mod tests {
         assert_eq!(suggested_save_name(&item), "LINE_m99.svg");
         item.file_name = Some("whiteboard.png".into());
         assert_eq!(suggested_save_name(&item), "whiteboard.png");
+    }
+
+    #[test]
+    fn sanitize_file_name_blocks_traversal_and_invalid_chars() {
+        assert_eq!(sanitize_file_name("../../evil.bat"), "evil.bat");
+        assert_eq!(sanitize_file_name(r"a\b\c:d?.png"), "c_d_.png");
+        assert_eq!(sanitize_file_name("สรุปรายงาน.pdf"), "สรุปรายงาน.pdf");
+        assert_eq!(sanitize_file_name("..."), "file");
+        assert_eq!(sanitize_file_name(""), "file");
+        assert_eq!(sanitize_file_name("report.txt. "), "report.txt");
     }
 }

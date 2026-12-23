@@ -32,15 +32,37 @@ pub fn init(service: LaabService, bridge: TokioBridge, cx: &mut App) {
     cx.set_global(LiffOpener { service, bridge });
 }
 
+/// Returns true only for external URI schemes safe to hand off to the OS shell.
+pub fn is_safe_external_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https" | "mailto" | "tel")
+}
+
+/// Returns true if [`open_url`] will accept `raw` (either a recognized LIFF
+/// link or a safe external URI scheme).
+pub fn is_allowed_open_url(raw: &str) -> bool {
+    laab_core::liff::parse_link(raw).is_some() || is_safe_external_url(raw)
+}
+
 /// Opens `url` in an on-demand LIFF WebView2 window if it is a LIFF link,
-/// otherwise delegates to `cx.open_url`.
+/// otherwise delegates safe URLs to `cx.open_url`.
 pub fn open_url(url: &str, chat_id: Option<String>, cx: &mut App) {
     if laab_core::liff::parse_link(url).is_none() {
-        cx.open_url(url);
+        if is_safe_external_url(url) {
+            cx.open_url(url);
+        } else {
+            tracing::warn!("blocked unsafe external url scheme: {url}");
+        }
         return;
     }
     let Some(opener) = cx.try_global::<LiffOpener>().cloned() else {
-        cx.open_url(url);
+        if is_safe_external_url(url) {
+            cx.open_url(url);
+        } else {
+            tracing::warn!("blocked unsafe external url scheme: {url}");
+        }
         return;
     };
     let target = url.to_string();
@@ -193,18 +215,15 @@ fn run_webview2_window() -> Result<()> {
             "liff" => false,
             "laab-open" => {
                 if let Some((_, target)) = u.query_pairs().find(|(k, _)| k == "url")
-                    && (target.starts_with("http://")
-                        || target.starts_with("https://")
-                        || target.starts_with("mailto:")
-                        || target.starts_with("tel:"))
+                    && is_safe_external_url(target.as_ref())
                 {
                     let _ = open::that_detached(target.as_ref());
                 }
                 false
             }
             "http" | "https" | "about" | "data" | "blob" => true,
-            _ => {
-                let _ = open::that_detached(&url_str);
+            scheme => {
+                tracing::warn!("blocked unsafe LIFF navigation scheme: {scheme}");
                 false
             }
         }
@@ -255,5 +274,18 @@ mod tests {
         let json = serde_json::to_string(&payload).unwrap();
         let decoded: LiffLaunchPayload = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.url, view.url);
+    }
+
+    #[test]
+    fn allows_only_safe_external_url_schemes() {
+        assert!(is_safe_external_url("https://example.com/path?a=1"));
+        assert!(is_safe_external_url("http://example.com"));
+        assert!(is_safe_external_url("mailto:user@example.com"));
+        assert!(is_safe_external_url("tel:+66812345678"));
+        assert!(!is_safe_external_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_safe_external_url("search-ms:query=foo"));
+        assert!(!is_safe_external_url("not a url"));
     }
 }

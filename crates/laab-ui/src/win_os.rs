@@ -892,6 +892,9 @@ mod imp {
                 LRESULT(0)
             }
             WM_COPYDATA => {
+                if lparam.0 == 0 {
+                    return LRESULT(0);
+                }
                 let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
                 if cds.dwData == COPYDATA_MAGIC && !cds.lpData.is_null() && cds.cbData > 0 {
                     let bytes = unsafe {
