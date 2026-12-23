@@ -28,9 +28,18 @@ use crate::runtime::TokioBridge;
 use crate::theme::Theme;
 use crate::views::bookmarks::{BookmarksBarCallbacks, render_bookmarks_bar};
 use crate::views::composer::{ComposerEvent, ComposerView};
+use crate::views::login::is_authenticated_state;
 use crate::views::message_row::{StringCallback, UnitCallback};
 use crate::views::sticker_panel::{StickerPanelEvent, StickerPanelView};
 use crate::views::timeline::{TimelineEvent, TimelineView};
+
+fn composer_disabled_for(session_state: &str, chat: Option<&Chat>) -> bool {
+    !is_authenticated_state(session_state) || chat.is_some_and(|c| c.invited)
+}
+
+fn is_group_chat(chat: &Chat) -> bool {
+    chat.kind == "group" || chat.id.starts_with('c') || chat.id.starts_with('r')
+}
 
 /// Events emitted by [`ChatView`] up to [`crate::app::LaabApp`].
 #[derive(Debug, Clone)]
@@ -219,6 +228,17 @@ impl ChatView {
         self.timeline.update(cx, |tl, _| {
             tl.set_identity(mid, name);
         });
+        let session_state = self.service.session().state;
+        let disabled = composer_disabled_for(&session_state, self.chat.as_ref());
+        if disabled && self.sticker_open {
+            self.sticker_open = false;
+        }
+        self.composer.update(cx, |c, cx| {
+            c.set_disabled(disabled, cx);
+            if disabled {
+                c.set_sticker_open(false, cx);
+            }
+        });
     }
 
     pub fn active_chat_id(&self) -> Option<&str> {
@@ -245,11 +265,10 @@ impl ChatView {
             self.announcement_menu = None;
             self.chat_bookmarks.clear();
             self.bookmarks_open = false;
-            let is_group = chat.as_ref().is_some_and(|c| c.kind == "group");
+            let is_group = chat.as_ref().is_some_and(is_group_chat);
             let is_bot = chat.as_ref().is_some_and(|c| c.kind == "bot");
             let session_state = self.service.session().state;
-            let disabled = !matches!(session_state.as_str(), "ready" | "demo")
-                || chat.as_ref().is_some_and(|c| c.invited);
+            let disabled = composer_disabled_for(&session_state, chat.as_ref());
 
             self.timeline.update(cx, |tl, cx| {
                 tl.set_chat(chat, cx);
@@ -284,9 +303,20 @@ impl ChatView {
     /// Updates active chat metadata without resetting the timeline.
     pub fn update_chat_meta(&mut self, chat: Chat, cx: &mut Context<Self>) {
         if self.active_chat_id() == Some(chat.id.as_str()) {
+            let session_state = self.service.session().state;
+            let disabled = composer_disabled_for(&session_state, Some(&chat));
+            if disabled && self.sticker_open {
+                self.sticker_open = false;
+            }
             self.chat = Some(chat.clone());
             self.timeline.update(cx, |tl, _| {
                 tl.update_chat_meta(chat);
+            });
+            self.composer.update(cx, |c, cx| {
+                c.set_disabled(disabled, cx);
+                if disabled {
+                    c.set_sticker_open(false, cx);
+                }
             });
             cx.notify();
         }
@@ -466,17 +496,22 @@ impl ChatView {
                 .await
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(()) => {
-                    view.announcements.retain(|a| a.seq != announcement.seq);
-                    if view.announcements.is_empty() {
-                        view.announcements_open = false;
-                    }
-                    cx.emit(ChatViewEvent::Notice("เลิกประกาศแล้ว".into()));
-                    cx.notify();
+            let _ = this.update(cx, |view, cx| {
+                if view.active_chat_id() != Some(chat_id.as_str()) {
+                    return;
                 }
-                Err(err) => {
-                    cx.emit(ChatViewEvent::Notice(format!("เลิกประกาศไม่สำเร็จ: {err}")));
+                match res {
+                    Ok(()) => {
+                        view.announcements.retain(|a| a.seq != announcement.seq);
+                        if view.announcements.is_empty() {
+                            view.announcements_open = false;
+                        }
+                        cx.emit(ChatViewEvent::Notice("เลิกประกาศแล้ว".into()));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        cx.emit(ChatViewEvent::Notice(format!("เลิกประกาศไม่สำเร็จ: {err}")));
+                    }
                 }
             });
         })
@@ -1073,5 +1108,66 @@ impl ChatView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_chat(invited: bool) -> Chat {
+        Chat {
+            id: "c1".into(),
+            kind: "dm".into(),
+            name: "Test".into(),
+            invited,
+            ..Chat::default()
+        }
+    }
+
+    #[test]
+    fn composer_enabled_for_signed_in_and_demo_sessions() {
+        let chat = sample_chat(false);
+        assert!(!composer_disabled_for("signed_in", Some(&chat)));
+        assert!(!composer_disabled_for("demo", Some(&chat)));
+    }
+
+    #[test]
+    fn composer_disabled_for_unauthenticated_or_invited_chats() {
+        let normal = sample_chat(false);
+        let invited = sample_chat(true);
+        assert!(composer_disabled_for("starting", Some(&normal)));
+        assert!(composer_disabled_for("signed_out", Some(&normal)));
+        assert!(composer_disabled_for("logging_in", Some(&normal)));
+        assert!(composer_disabled_for("signed_in", Some(&invited)));
+        assert!(composer_disabled_for("demo", Some(&invited)));
+    }
+
+    #[test]
+    fn group_chat_detection_matches_timeline_rules() {
+        let dm = Chat {
+            id: "u123".into(),
+            kind: "dm".into(),
+            ..Chat::default()
+        };
+        let group_by_kind = Chat {
+            id: "g_custom".into(),
+            kind: "group".into(),
+            ..Chat::default()
+        };
+        let group_by_prefix = Chat {
+            id: "c123".into(),
+            kind: "dm".into(),
+            ..Chat::default()
+        };
+        let room_by_prefix = Chat {
+            id: "r456".into(),
+            kind: "dm".into(),
+            ..Chat::default()
+        };
+        assert!(!is_group_chat(&dm));
+        assert!(is_group_chat(&group_by_kind));
+        assert!(is_group_chat(&group_by_prefix));
+        assert!(is_group_chat(&room_by_prefix));
     }
 }

@@ -581,10 +581,25 @@ impl TimelineView {
             });
 
         if let Some(src) = local_existing {
-            match std::fs::copy(&src, &dest) {
-                Ok(_) => cx.emit(TimelineEvent::Notice("บันทึกไฟล์แล้ว".into())),
-                Err(err) => cx.emit(TimelineEvent::Notice(format!("บันทึกไฟล์ไม่สำเร็จ: {err}"))),
-            }
+            let bridge = self.bridge.clone();
+            cx.spawn(async move |this, cx| {
+                let res = bridge
+                    .spawn(async move {
+                        tokio::task::spawn_blocking(move || export_local_file(&src, &dest))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("task failed: {e}"))?
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("task failed: {e}"))
+                    .and_then(|r| r);
+                let _ = this.update(cx, |_, cx| match res {
+                    Ok(()) => cx.emit(TimelineEvent::Notice("บันทึกไฟล์แล้ว".into())),
+                    Err(err) => {
+                        cx.emit(TimelineEvent::Notice(format!("บันทึกไฟล์ไม่สำเร็จ: {err}")))
+                    }
+                });
+            })
+            .detach();
             return;
         }
 
@@ -757,7 +772,8 @@ impl TimelineView {
 
         let last_is_mine = next_msgs.last().is_some_and(|m| m.mine);
         let first_changed = prev_first_id != next_msgs.first().map(|m| m.id.clone());
-        let last_same = prev_last_id.is_some() && prev_last_id == next_msgs.last().map(|m| m.id.clone());
+        let last_changed = prev_last_id != next_msgs.last().map(|m| m.id.clone());
+        let last_same = prev_last_id.is_some() && !last_changed;
 
         self.messages = next_msgs;
         self.rebuild_rows();
@@ -771,7 +787,11 @@ impl TimelineView {
             let added = self.rows.len() - prev_rows_len;
             self.list_state.splice(0..0, added);
         } else {
-            let should_stick = self.list_state.is_following_tail() || last_is_mine;
+            let should_stick = should_stick_to_tail(
+                self.list_state.is_following_tail(),
+                last_is_mine,
+                last_changed,
+            );
             self.list_state.reset(self.rows.len());
             if should_stick {
                 self.list_state.set_follow_mode(FollowMode::Tail);
@@ -811,7 +831,7 @@ impl TimelineView {
         cx.spawn(async move |this, cx| {
             let cid = chat_id.clone();
             let fetched = bridge
-                .spawn(async move { laab_core::line::fetch_history(&state, &cid).await })
+                .spawn(async move { laab_core::line::fetch_older(&state, &cid).await })
                 .await
                 .ok()
                 .and_then(|r| r.ok())
@@ -821,9 +841,18 @@ impl TimelineView {
                     return;
                 }
                 if fetched > 0 {
+                    let before_len = view.messages.len();
+                    let before_first = view.messages.first().map(|m| m.id.clone());
                     view.limit = view.limit.max(prev_len) + fetched;
-                    view.older_state = OlderState::Idle;
                     view.load_messages_local(false);
+                    let after_first = view.messages.first().map(|m| m.id.as_str());
+                    view.older_state = next_older_state(
+                        fetched,
+                        before_len,
+                        view.messages.len(),
+                        before_first.as_deref(),
+                        after_first,
+                    );
                 } else {
                     view.older_state = OlderState::End;
                 }
@@ -1016,11 +1045,13 @@ impl TimelineView {
                         }
                     });
                 if let Some(path) = local_existing {
-                    let res = if reveal {
-                        reveal_in_explorer(&path)
-                    } else {
-                        open_local_path(&path)
-                    };
+                    let res = prepare_cached_for_open(&path, reveal).and_then(|target| {
+                        if reveal {
+                            reveal_in_explorer(&target).map_err(anyhow::Error::from)
+                        } else {
+                            open_local_path(&target).map_err(anyhow::Error::from)
+                        }
+                    });
                     if let Err(err) = res {
                         file_notice(format!("เปิดไฟล์ไม่สำเร็จ: {err}"), window, cx);
                     }
@@ -1038,7 +1069,10 @@ impl TimelineView {
                 let file_name = msg.file_name.clone();
                 notify("กำลังดาวน์โหลดไฟล์…".into(), window, cx);
                 let task = bridge.spawn(async move {
-                    laab_core::media::download_file(&state, &chat_id, &msg_id, file_name).await
+                    let path =
+                        laab_core::media::download_file(&state, &chat_id, &msg_id, file_name)
+                            .await?;
+                    prepare_cached_for_open(&path, reveal)
                 });
                 cx.spawn(async move |cx| {
                     let res = task.await;
@@ -1077,11 +1111,12 @@ impl TimelineView {
         let flex_service = self.service.clone();
         let flex_bridge = self.bridge.clone();
         let flex_chat_id = self.active_chat_id().map(str::to_string);
+        let weak_flex = weak.clone();
         let on_flex_action: FlexActionCallback = Rc::new(move |action, window, cx| {
             match action.kind.as_str() {
                 "uri" => {
                     if let Some(uri) = &action.uri {
-                        crate::liff_window::open_url(uri, None, cx);
+                        crate::liff_window::open_url(uri, flex_chat_id.clone(), cx);
                     }
                 }
                 "clipboard" => {
@@ -1101,19 +1136,60 @@ impl TimelineView {
                     {
                         let s = flex_service.clone();
                         let send_text = text.clone();
-                        flex_bridge.spawn(async move {
-                            let _ = s.send_text(&cid, &send_text, vec![], None, None, false).await;
-                        });
-                        flex_notice(format!("ส่งข้อความ: {text}"), window, cx);
+                        let b = flex_bridge.clone();
+                        let w = weak_flex.clone();
+                        cx.spawn(async move |cx| {
+                            let res = b
+                                .spawn(async move {
+                                    s.send_text(&cid, &send_text, vec![], None, None, false)
+                                        .await
+                                })
+                                .await;
+                            let notice = match res {
+                                Ok(Ok(_)) => None,
+                                Ok(Err(err)) => Some(format!("ส่งข้อความไม่สำเร็จ: {err}")),
+                                Err(err) => Some(format!("ส่งข้อความไม่สำเร็จ: {err}")),
+                            };
+                            if let Some(msg) = notice {
+                                let _ = w.update(cx, |_, cx| {
+                                    cx.emit(TimelineEvent::Notice(msg));
+                                });
+                            }
+                        })
+                        .detach();
                     }
                 }
                 "postback" => {
                     let label = action
                         .display_text
-                        .as_deref()
-                        .or(action.label.as_deref())
-                        .unwrap_or("postback");
-                    flex_notice(format!("ดำเนินการ: {label}"), window, cx);
+                        .clone()
+                        .or_else(|| action.label.clone())
+                        .unwrap_or_else(|| "postback".into());
+                    let data = action.data.clone().unwrap_or_default();
+                    if let Some(cid) = flex_chat_id.clone()
+                        && !data.is_empty()
+                    {
+                        let s = flex_service.clone();
+                        let b = flex_bridge.clone();
+                        let w = weak_flex.clone();
+                        let display = action.display_text.clone();
+                        cx.spawn(async move |cx| {
+                            let res = b
+                                .spawn(async move {
+                                    s.send_postback(&cid, None, &data, display.as_deref()).await
+                                })
+                                .await;
+                            let msg = match res {
+                                Ok(Ok(())) => format!("ดำเนินการแล้ว: {label}"),
+                                Ok(Err(err)) => format!("ดำเนินการไม่สำเร็จ: {err}"),
+                                Err(err) => format!("ดำเนินการไม่สำเร็จ: {err}"),
+                            };
+                            let _ = w.update(cx, |_, cx| {
+                                cx.emit(TimelineEvent::Notice(msg));
+                            });
+                        })
+                        .detach();
+                    }
                 }
                 other => {
                     flex_notice(format!("ยังไม่รองรับปุ่ม Flex แบบ {other}"), window, cx);
@@ -1310,5 +1386,104 @@ impl TimelineView {
         }
 
         container.into_any_element()
+    }
+}
+
+/// Return a plaintext path safe to hand to OS apps or Explorer.
+/// Encrypted cache files are decrypted via `cache::plain_copy` for open, or
+/// exported via `cache::export_to_downloads` for reveal.
+fn prepare_cached_for_open(path: &Path, reveal: bool) -> anyhow::Result<std::path::PathBuf> {
+    if reveal {
+        if laab_core::vault::is_encrypted(path) {
+            laab_core::cache::export_to_downloads(path)
+        } else {
+            Ok(path.to_path_buf())
+        }
+    } else {
+        laab_core::cache::plain_copy(path)
+    }
+}
+
+fn export_local_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
+    if laab_core::vault::is_encrypted(src) {
+        laab_core::vault::export(src, dest)
+    } else {
+        std::fs::copy(src, dest)?;
+        Ok(())
+    }
+}
+
+fn next_older_state(
+    fetched: usize,
+    before_len: usize,
+    after_len: usize,
+    before_first: Option<&str>,
+    after_first: Option<&str>,
+) -> OlderState {
+    if fetched == 0 {
+        OlderState::End
+    } else if after_len > before_len || after_first != before_first {
+        OlderState::Idle
+    } else {
+        OlderState::End
+    }
+}
+
+fn should_stick_to_tail(following_tail: bool, last_is_mine: bool, last_changed: bool) -> bool {
+    following_tail || (last_changed && last_is_mine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stick_to_tail_only_when_following_or_new_own_message() {
+        assert!(should_stick_to_tail(true, false, false));
+        assert!(should_stick_to_tail(true, true, true));
+        assert!(should_stick_to_tail(false, true, true));
+        // Scrolled up reading history: reactions/reads on old messages must not yank scroll.
+        assert!(!should_stick_to_tail(false, true, false));
+        assert!(!should_stick_to_tail(false, false, true));
+        assert!(!should_stick_to_tail(false, false, false));
+    }
+
+    #[test]
+    fn older_state_stops_when_no_rows_added() {
+        assert_eq!(
+            next_older_state(0, 100, 100, Some("m1"), Some("m1")),
+            OlderState::End
+        );
+        // fetched > 0 but filtered out before storing: avoid looping forever.
+        assert_eq!(
+            next_older_state(5, 100, 100, Some("m1"), Some("m1")),
+            OlderState::End
+        );
+        assert_eq!(
+            next_older_state(50, 100, 150, Some("m51"), Some("m1")),
+            OlderState::Idle
+        );
+        assert_eq!(
+            next_older_state(10, 100, 100, Some("m10"), Some("m1")),
+            OlderState::Idle
+        );
+    }
+
+    #[test]
+    fn export_local_file_copies_plaintext() {
+        let dir = std::env::temp_dir().join(format!(
+            "laab-timeline-export-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.bin");
+        let dest = dir.join("dest.bin");
+        let data = b"hello plaintext attachment";
+        std::fs::write(&src, data).unwrap();
+
+        export_local_file(&src, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

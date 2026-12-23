@@ -416,6 +416,7 @@ impl TextBuffer {
         let clamped = Self::clamp_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.marked_range = None;
     }
 
     fn select_to(&mut self, offset: usize) {
@@ -429,12 +430,14 @@ impl TextBuffer {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.marked_range = None;
     }
 
     fn select_range(&mut self, range: Range<usize>) {
         let clamped = Self::clamp_char_range(&self.content, &range);
         self.selected_range = clamped;
         self.selection_reversed = false;
+        self.marked_range = None;
     }
 
     fn set_selected_range_utf16(&mut self, range_utf16: Range<usize>) {
@@ -520,6 +523,11 @@ impl TextBuffer {
         self.selection_reversed = false;
     }
 
+    fn replace_selected_range(&mut self, new_text: &str) {
+        self.marked_range = None;
+        self.replace_text_in_range(None, new_text);
+    }
+
     fn backspace(&mut self) -> bool {
         if self.selected_range.is_empty() {
             let cursor = self.cursor_offset();
@@ -529,7 +537,7 @@ impl TextBuffer {
             }
             self.select_to(prev);
         }
-        self.replace_text_in_range(None, "");
+        self.replace_selected_range("");
         true
     }
 
@@ -542,7 +550,7 @@ impl TextBuffer {
             }
             self.select_to(next);
         }
-        self.replace_text_in_range(None, "");
+        self.replace_selected_range("");
         true
     }
 
@@ -555,7 +563,7 @@ impl TextBuffer {
             }
             self.select_to(prev);
         }
-        self.replace_text_in_range(None, "");
+        self.replace_selected_range("");
         true
     }
 
@@ -836,6 +844,54 @@ fn adjust_scroll_offset(
     scroll
 }
 
+/// Clamps `current` scroll offset to valid bounds without snapping to the caret.
+fn clamp_scroll_offset(
+    current: Point<Pixels>,
+    viewport: gpui::Size<Pixels>,
+    content_width: Pixels,
+    content_height: Pixels,
+    multiline: bool,
+) -> Point<Pixels> {
+    let mut scroll = current;
+    if multiline {
+        scroll.x = Pixels::ZERO;
+        let max_scroll_y = (content_height - viewport.height).max(Pixels::ZERO);
+        scroll.y = scroll.y.clamp(Pixels::ZERO, max_scroll_y);
+    } else {
+        scroll.y = Pixels::ZERO;
+        let margin = px(CARET_SCROLL_MARGIN_PX);
+        let max_scroll_x =
+            (content_width + px(CARET_WIDTH_PX) + margin - viewport.width).max(Pixels::ZERO);
+        scroll.x = scroll.x.clamp(Pixels::ZERO, max_scroll_x);
+    }
+    scroll
+}
+
+fn scroll_offset_for_frame(
+    current: Point<Pixels>,
+    caret_pos: Point<Pixels>,
+    line_height: Pixels,
+    viewport: gpui::Size<Pixels>,
+    content_width: Pixels,
+    content_height: Pixels,
+    multiline: bool,
+    reveal_caret: bool,
+) -> Point<Pixels> {
+    if reveal_caret {
+        adjust_scroll_offset(
+            current,
+            caret_pos,
+            line_height,
+            viewport,
+            content_width,
+            content_height,
+            multiline,
+        )
+    } else {
+        clamp_scroll_offset(current, viewport, content_width, content_height, multiline)
+    }
+}
+
 /// Builds non-overlapping `TextRun` slices covering one logical line, applying
 /// an underline decoration to any intersection with `marked_range`.
 fn build_line_runs(
@@ -1038,6 +1094,7 @@ pub struct TextInput {
     is_selecting: bool,
     preferred_x: Option<Pixels>,
     scroll_offset: Point<Pixels>,
+    reveal_caret: bool,
     last_layout: Option<CachedLayout>,
     last_bounds: Option<Bounds<Pixels>>,
     last_visual_lines: usize,
@@ -1078,6 +1135,7 @@ impl TextInput {
             is_selecting: false,
             preferred_x: None,
             scroll_offset: Point::default(),
+            reveal_caret: true,
             last_layout: None,
             last_bounds: None,
             last_visual_lines: 1,
@@ -1136,6 +1194,7 @@ impl TextInput {
         self.buffer.selection_reversed = false;
         self.preferred_x = None;
         self.scroll_offset = Point::default();
+        self.reveal_caret = true;
         self.last_layout = None;
         window.notify_text_input_changed(&self.focus_handle);
         self.emit_changed(cx);
@@ -1229,8 +1288,10 @@ impl TextInput {
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        self.theme = theme;
-        cx.notify();
+        if self.theme.mode != theme.mode {
+            self.theme = theme;
+            cx.notify();
+        }
     }
 
     pub fn set_password(&mut self, password: bool, window: &Window, cx: &mut Context<Self>) {
@@ -1278,6 +1339,7 @@ impl TextInput {
         self.preferred_x = None;
         self.last_layout = None;
         self.scroll_offset = Point::default();
+        self.reveal_caret = true;
         self.last_visual_lines = self.estimated_visual_lines();
         window.notify_text_input_changed(&self.focus_handle);
         self.reset_blink(cx);
@@ -1285,7 +1347,23 @@ impl TextInput {
     }
 
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.mention_ranges.clear();
+        self.intercept_arrows = false;
         self.set_text("", window, cx);
+    }
+
+    /// Clears the text buffer and cached layout without requiring a `&Window`.
+    /// Useful when wiping credentials or overlays on background session transitions.
+    pub fn clear_silent(&mut self, cx: &mut Context<Self>) {
+        self.mention_ranges.clear();
+        self.intercept_arrows = false;
+        self.buffer.set_content("");
+        self.preferred_x = None;
+        self.last_layout = None;
+        self.scroll_offset = Point::default();
+        self.reveal_caret = true;
+        self.last_visual_lines = self.estimated_visual_lines();
+        cx.notify();
     }
 
     /// Inserts `text` at the current selection/caret (useful for `@mention` insertion).
@@ -1362,17 +1440,27 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let had_mark = self.buffer.marked_range.is_some();
         self.buffer.move_to(offset);
         self.preferred_x = None;
+        self.reveal_caret = true;
         self.reset_blink(cx);
+        if had_mark {
+            window.notify_text_input_changed(&self.focus_handle);
+        }
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let had_mark = self.buffer.marked_range.is_some();
         self.buffer.select_to(offset);
         self.preferred_x = None;
+        self.reveal_caret = true;
         self.reset_blink(cx);
+        if had_mark {
+            window.notify_text_input_changed(&self.focus_handle);
+        }
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1607,9 +1695,14 @@ impl TextInput {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        let had_mark = self.buffer.marked_range.is_some();
         self.buffer.select_range(0..self.buffer.content.len());
         self.preferred_x = None;
+        self.reveal_caret = true;
         self.reset_blink(cx);
+        if had_mark {
+            window.notify_text_input_changed(&self.focus_handle);
+        }
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1631,6 +1724,7 @@ impl TextInput {
         }
         if self.buffer.backspace() {
             self.preferred_x = None;
+            self.reveal_caret = true;
             window.notify_text_input_changed(&self.focus_handle);
             self.emit_changed(cx);
             self.reset_blink(cx);
@@ -1646,6 +1740,7 @@ impl TextInput {
         }
         if self.buffer.delete() {
             self.preferred_x = None;
+            self.reveal_caret = true;
             window.notify_text_input_changed(&self.focus_handle);
             self.emit_changed(cx);
             self.reset_blink(cx);
@@ -1666,6 +1761,7 @@ impl TextInput {
         }
         if self.buffer.delete_word_backward() {
             self.preferred_x = None;
+            self.reveal_caret = true;
             window.notify_text_input_changed(&self.focus_handle);
             self.emit_changed(cx);
             self.reset_blink(cx);
@@ -1689,6 +1785,7 @@ impl TextInput {
         cx.write_to_clipboard(ClipboardItem::new_string(
             self.buffer.selected_text().to_string(),
         ));
+        self.buffer.marked_range = None;
         self.replace_text_in_range(None, "", window, cx);
     }
 
@@ -1754,17 +1851,27 @@ impl TextInput {
             } else {
                 0..self.buffer.content.len()
             };
+            let had_mark = self.buffer.marked_range.is_some();
             self.buffer.select_range(range);
             self.preferred_x = None;
+            self.reveal_caret = true;
             self.reset_blink(cx);
+            if had_mark {
+                window.notify_text_input_changed(&self.focus_handle);
+            }
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
         } else if event.click_count == 2 {
             self.is_selecting = false;
             let range = self.buffer.word_range_at(idx);
+            let had_mark = self.buffer.marked_range.is_some();
             self.buffer.select_range(range);
             self.preferred_x = None;
+            self.reveal_caret = true;
             self.reset_blink(cx);
+            if had_mark {
+                window.notify_text_input_changed(&self.focus_handle);
+            }
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
         } else {
@@ -1814,6 +1921,7 @@ impl TextInput {
         let next_y = (self.scroll_offset.y - dy).clamp(Pixels::ZERO, max_scroll_y);
         if next_y != self.scroll_offset.y {
             self.scroll_offset.y = next_y;
+            self.reveal_caret = false;
             cx.notify();
         }
     }
@@ -1935,6 +2043,7 @@ impl EntityInputHandler for TextInput {
     ) {
         self.buffer.set_selected_range_utf16(range_utf16);
         self.preferred_x = None;
+        self.reveal_caret = true;
         self.reset_blink(cx);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
@@ -1989,6 +2098,7 @@ impl EntityInputHandler for TextInput {
         }
         self.buffer.replace_text_in_range(range_utf16, new_text);
         self.preferred_x = None;
+        self.reveal_caret = true;
         window.notify_text_input_changed(&self.focus_handle);
         self.emit_changed(cx);
         self.reset_blink(cx);
@@ -2009,6 +2119,7 @@ impl EntityInputHandler for TextInput {
         self.buffer
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range_utf16);
         self.preferred_x = None;
+        self.reveal_caret = true;
         window.notify_text_input_changed(&self.focus_handle);
         self.emit_changed(cx);
         self.reset_blink(cx);
@@ -2231,7 +2342,10 @@ impl Element for TextElement {
             .buffer
             .content_to_display_offset(input.buffer.cursor_offset());
         let (_, caret_local) = layout.caret_position_for_display_offset(display_cursor);
-        let scroll_offset = adjust_scroll_offset(
+        let viewport_shrunk = input.last_bounds.is_some_and(|prev| {
+            bounds.size.height < prev.size.height || bounds.size.width < prev.size.width
+        });
+        let scroll_offset = scroll_offset_for_frame(
             input.scroll_offset,
             caret_local,
             line_height,
@@ -2239,6 +2353,7 @@ impl Element for TextElement {
             layout.max_width,
             layout.total_height,
             multiline,
+            input.reveal_caret || viewport_shrunk,
         );
 
         let mut selection_color = self.theme.mention;
@@ -2364,6 +2479,7 @@ impl Element for TextElement {
         );
         self.input.update(cx, |input, _cx| {
             input.scroll_offset = scroll_offset;
+            input.reveal_caret = false;
             input.last_bounds = Some(bounds);
             input.last_layout = Some(layout);
             input.last_visual_lines = new_visual_lines;
@@ -2649,5 +2765,105 @@ mod tests {
         );
         assert_eq!(multi.x, px(0.0));
         assert_eq!(multi.y, px(60.0));
+    }
+
+    #[test]
+    fn set_content_empty_drops_sensitive_buffer_and_selection() {
+        let mut buf = TextBuffer::new();
+        buf.password = true;
+        buf.set_content("s3cr3t-password");
+        buf.marked_range = Some(0..4);
+        assert!(!buf.content.is_empty());
+
+        buf.set_content("");
+        assert_eq!(buf.content, "");
+        assert_eq!(buf.content.capacity(), 0);
+        assert_eq!(buf.selected_range, 0..0);
+        assert!(buf.marked_range.is_none());
+    }
+
+    #[test]
+    fn marked_range_cleared_on_navigation_and_ignored_by_deletes() {
+        let mut buf = TextBuffer::new();
+        buf.set_content("abcdef");
+        buf.marked_range = Some(0..3);
+        buf.selected_range = 5..5;
+
+        // Backspace must delete the grapheme before the caret ("e"), not marked_range ("abc").
+        assert!(buf.backspace());
+        assert_eq!(buf.content, "abcdf");
+        assert_eq!(buf.selected_range, 4..4);
+        assert!(buf.marked_range.is_none());
+
+        // Delete must delete the grapheme at the caret ("d"), not marked_range ("abc").
+        buf.marked_range = Some(0..3);
+        buf.selected_range = 3..3;
+        assert!(buf.delete());
+        assert_eq!(buf.content, "abcf");
+        assert_eq!(buf.selected_range, 3..3);
+        assert!(buf.marked_range.is_none());
+
+        // Word-backward delete must respect selected_range, not marked_range.
+        buf.set_content("one two three");
+        buf.marked_range = Some(0..3);
+        buf.selected_range = buf.content.len()..buf.content.len();
+        assert!(buf.delete_word_backward());
+        assert_eq!(buf.content, "one two ");
+        assert!(buf.marked_range.is_none());
+
+        // Caret/selection moves must clear any active marked_range.
+        buf.marked_range = Some(0..3);
+        buf.move_to(2);
+        assert!(buf.marked_range.is_none());
+
+        buf.marked_range = Some(0..3);
+        buf.select_to(5);
+        assert!(buf.marked_range.is_none());
+
+        buf.marked_range = Some(0..3);
+        buf.select_range(1..4);
+        assert!(buf.marked_range.is_none());
+    }
+
+    #[test]
+    fn multiline_scroll_persists_when_reveal_caret_is_false() {
+        // Caret is at the bottom (y=140), user scrolled up to y=20.
+        let scrolled = scroll_offset_for_frame(
+            point(px(0.0), px(20.0)),
+            point(px(10.0), px(140.0)),
+            px(20.0),
+            size(px(200.0), px(60.0)),
+            px(200.0),
+            px(160.0),
+            true,
+            false,
+        );
+        assert_eq!(scrolled.y, px(20.0));
+
+        // Still clamps to max_scroll_y (160 - 60 = 100) when reveal_caret is false.
+        let clamped = scroll_offset_for_frame(
+            point(px(0.0), px(180.0)),
+            point(px(10.0), px(0.0)),
+            px(20.0),
+            size(px(200.0), px(60.0)),
+            px(200.0),
+            px(160.0),
+            true,
+            false,
+        );
+        assert_eq!(clamped.y, px(100.0));
+
+        // When reveal_caret is true, snaps back to keep caret visible.
+        let revealed = scroll_offset_for_frame(
+            point(px(0.0), px(20.0)),
+            point(px(10.0), px(140.0)),
+            px(20.0),
+            size(px(200.0), px(60.0)),
+            px(200.0),
+            px(160.0),
+            true,
+            true,
+        );
+        assert_eq!(revealed.y, px(100.0));
     }
 }

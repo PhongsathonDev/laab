@@ -400,8 +400,28 @@ struct PendingImage {
 
 #[derive(Debug, Clone)]
 enum RetryKind {
-    SendMessage { silent: bool },
-    SendFiles(Vec<String>),
+    SendMessage {
+        chat_id: String,
+        text: String,
+        mentions: Vec<DraftMention>,
+        reply_to: Option<String>,
+        images: Vec<PendingImage>,
+        silent: bool,
+    },
+    SendFiles {
+        chat_id: String,
+        paths: Vec<String>,
+        silent: bool,
+    },
+}
+
+fn should_apply_send_completion(
+    active_chat_id: Option<&str>,
+    current_gen: u64,
+    origin_chat_id: &str,
+    origin_gen: u64,
+) -> bool {
+    active_chat_id == Some(origin_chat_id) && current_gen == origin_gen
 }
 
 #[derive(Debug, Clone)]
@@ -440,6 +460,7 @@ pub struct ComposerView {
     dragging_count: Option<usize>,
     sticker_open: bool,
     sending: bool,
+    send_gen: u64,
     failure: Option<SendFailure>,
     clear_input_on_next_frame: bool,
     restore_text: Option<String>,
@@ -552,6 +573,7 @@ impl ComposerView {
             dragging_count: None,
             sticker_open: false,
             sending: false,
+            send_gen: 0,
             failure: None,
             clear_input_on_next_frame: false,
             restore_text: None,
@@ -581,6 +603,8 @@ impl ComposerView {
             if changed {
                 if let Some(w) = window {
                     inp.clear(w, cx);
+                } else {
+                    self.clear_input_on_next_frame = true;
                 }
             }
         });
@@ -593,7 +617,11 @@ impl ComposerView {
             self.pending_images.clear();
             self.dropped_files.clear();
             self.dragging_count = None;
+            self.sending = false;
+            self.send_gen = self.send_gen.wrapping_add(1);
             self.failure = None;
+            self.restore_text = None;
+            self.pending_mention_pick = None;
             self.members = None;
             self.members_loading = false;
             if is_group {
@@ -601,6 +629,16 @@ impl ComposerView {
             }
         }
         cx.notify();
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        if self.disabled != disabled {
+            self.disabled = disabled;
+            self.input.update(cx, |inp, cx| {
+                inp.set_disabled(disabled, cx);
+            });
+            cx.notify();
+        }
     }
 
     pub fn set_sticker_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -810,9 +848,23 @@ impl ComposerView {
         let Some(chat_id) = self.chat_id.clone() else {
             return;
         };
+        self.dispatch_send_files(chat_id, paths, silent, cx);
+    }
+
+    fn dispatch_send_files(
+        &mut self,
+        chat_id: String,
+        paths: Vec<String>,
+        silent: bool,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() || self.sending || self.disabled {
             return;
         }
+        self.send_gen = self.send_gen.wrapping_add(1);
+        let origin_gen = self.send_gen;
+        let origin_chat = chat_id.clone();
+
         self.sending = true;
         self.failure = None;
         cx.notify();
@@ -836,6 +888,14 @@ impl ComposerView {
                 .unwrap_or_default();
 
             let _ = this.update(cx, |view, cx| {
+                if !should_apply_send_completion(
+                    view.chat_id.as_deref(),
+                    view.send_gen,
+                    &origin_chat,
+                    origin_gen,
+                ) {
+                    return;
+                }
                 view.sending = false;
                 if failed.is_empty() {
                     view.failure = None;
@@ -855,7 +915,11 @@ impl ComposerView {
                     view.failure = Some(SendFailure {
                         title,
                         detail,
-                        retry: Some(RetryKind::SendFiles(retry_paths)),
+                        retry: Some(RetryKind::SendFiles {
+                            chat_id: origin_chat,
+                            paths: retry_paths,
+                            silent,
+                        }),
                     });
                 }
                 cx.notify();
@@ -895,87 +959,20 @@ impl ComposerView {
 
         let reply_to = self.reply_to.as_ref().map(|m| m.id.clone());
         let saved_mentions = self.mentions.clone();
-        let spans = mention_spans_utf16(&trimmed_end, &saved_mentions);
         let images = self.pending_images.clone();
-        let had_images = !images.is_empty();
 
-        self.sending = true;
-        self.failure = None;
-        self.mentions.clear();
-        self.pick_index = 0;
-        self.dismissed_at = None;
-        cx.notify();
-
-        let service = self.service.clone();
-        let bridge = self.bridge.clone();
-        let input_entity = self.input.clone();
-
-        cx.spawn(async move |this, cx| {
-            let text_for_send = trimmed_end.clone();
-            let result = bridge
-                .spawn(async move {
-                    let mut sent_ids = Vec::new();
-                    let mut first_err: Option<anyhow::Error> = None;
-                    for img in &images {
-                        if first_err.is_some() {
-                            break;
-                        }
-                        match service
-                            .send_image(&chat_id, img.bytes.clone(), Some(&img.name))
-                            .await
-                        {
-                            Ok(()) => sent_ids.push(img.id),
-                            Err(err) => first_err = Some(err),
-                        }
-                    }
-                    if let Some(err) = first_err {
-                        return (sent_ids, Err(err));
-                    }
-                    if has_text {
-                        if let Err(err) = service
-                            .send_text(&chat_id, &text_for_send, spans, reply_to, None, silent)
-                            .await
-                        {
-                            return (sent_ids, Err(err));
-                        }
-                    }
-                    (sent_ids, Ok(()))
-                })
-                .await
-                .unwrap_or_else(|e| (Vec::new(), Err(anyhow::anyhow!("task failed: {e}"))));
-
-            let _ = this.update(cx, |view, cx| {
-                view.sending = false;
-                let (sent_ids, outcome) = result;
-                if !sent_ids.is_empty() {
-                    view.pending_images.retain(|i| !sent_ids.contains(&i.id));
-                }
-                match outcome {
-                    Ok(()) => {
-                        view.reply_to = None;
-                        view.reply_sender_name = None;
-                        view.failure = None;
-                        let _ = input_entity;
-                        // Clear input on the next render frame (no `&mut Window` inside async task).
-                        view.clear_input_on_next_frame = true;
-                    }
-                    Err(err) => {
-                        view.mentions = saved_mentions;
-                        view.failure = Some(SendFailure {
-                            title: if had_images {
-                                "ส่งรูปหรือข้อความไม่สำเร็จ".into()
-                            } else {
-                                "ยังไม่ได้ส่งข้อความนี้".into()
-                            },
-                            detail: err.to_string(),
-                            retry: Some(RetryKind::SendMessage { silent }),
-                        });
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        // Clear on the next paint frame immediately (before async send finishes)
+        // so typing a follow-up message while the request is in flight is not wiped.
+        self.clear_input_on_next_frame = true;
+        self.dispatch_send_message(
+            chat_id,
+            trimmed_end,
+            saved_mentions,
+            reply_to,
+            images,
+            silent,
+            cx,
+        );
     }
 
     fn send_current_with_window(
@@ -1002,21 +999,59 @@ impl ComposerView {
 
         let reply_to = self.reply_to.as_ref().map(|m| m.id.clone());
         let saved_mentions = self.mentions.clone();
-        let spans = mention_spans_utf16(&trimmed_end, &saved_mentions);
         let images = self.pending_images.clone();
-        let had_images = !images.is_empty();
+
+        self.input.update(cx, |inp, cx| inp.clear(window, cx));
+        self.dispatch_send_message(
+            chat_id,
+            trimmed_end,
+            saved_mentions,
+            reply_to,
+            images,
+            silent,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_send_message(
+        &mut self,
+        chat_id: String,
+        trimmed_end: String,
+        saved_mentions: Vec<DraftMention>,
+        reply_to: Option<String>,
+        images: Vec<PendingImage>,
+        silent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sending || self.disabled {
+            return;
+        }
+
+        let has_text = !trimmed_end.trim().is_empty();
+        let has_images = !images.is_empty();
+        if !has_text && !has_images {
+            return;
+        }
+
+        let spans = mention_spans_utf16(&trimmed_end, &saved_mentions);
+        let had_images = has_images;
+
+        self.send_gen = self.send_gen.wrapping_add(1);
+        let origin_gen = self.send_gen;
+        let origin_chat = chat_id.clone();
 
         self.sending = true;
         self.failure = None;
         self.mentions.clear();
         self.pick_index = 0;
         self.dismissed_at = None;
-        self.input.update(cx, |inp, cx| inp.clear(window, cx));
+        self.restore_text = None;
         cx.notify();
 
         let service = self.service.clone();
         let bridge = self.bridge.clone();
-        let input_entity = self.input.clone();
+        let reply_for_send = reply_to.clone();
 
         cx.spawn(async move |this, cx| {
             let text_for_send = trimmed_end.clone();
@@ -1037,24 +1072,45 @@ impl ComposerView {
                         }
                     }
                     if let Some(err) = first_err {
-                        return (sent_ids, Err(err));
+                        return (sent_ids, images, Err(err));
                     }
                     if has_text {
                         if let Err(err) = service
-                            .send_text(&chat_id, &text_for_send, spans, reply_to, None, silent)
+                            .send_text(
+                                &chat_id,
+                                &text_for_send,
+                                spans,
+                                reply_for_send,
+                                None,
+                                silent,
+                            )
                             .await
                         {
-                            return (sent_ids, Err(err));
+                            return (sent_ids, images, Err(err));
                         }
                     }
-                    (sent_ids, Ok(()))
+                    (sent_ids, images, Ok(()))
                 })
                 .await
-                .unwrap_or_else(|e| (Vec::new(), Err(anyhow::anyhow!("task failed: {e}"))));
+                .unwrap_or_else(|e| {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Err(anyhow::anyhow!("task failed: {e}")),
+                    )
+                });
 
             let _ = this.update(cx, |view, cx| {
+                if !should_apply_send_completion(
+                    view.chat_id.as_deref(),
+                    view.send_gen,
+                    &origin_chat,
+                    origin_gen,
+                ) {
+                    return;
+                }
                 view.sending = false;
-                let (sent_ids, outcome) = result;
+                let (sent_ids, images, outcome) = result;
                 if !sent_ids.is_empty() {
                     view.pending_images.retain(|i| !sent_ids.contains(&i.id));
                 }
@@ -1065,9 +1121,16 @@ impl ComposerView {
                         view.failure = None;
                     }
                     Err(err) => {
-                        view.mentions = saved_mentions;
-                        // Restore text in composer on failure.
-                        view.restore_text = Some(trimmed_end);
+                        let remaining_images: Vec<PendingImage> = images
+                            .into_iter()
+                            .filter(|i| !sent_ids.contains(&i.id))
+                            .collect();
+                        view.mentions = saved_mentions.clone();
+                        view.restore_text = if has_text {
+                            Some(trimmed_end.clone())
+                        } else {
+                            None
+                        };
                         view.failure = Some(SendFailure {
                             title: if had_images {
                                 "ส่งรูปหรือข้อความไม่สำเร็จ".into()
@@ -1075,11 +1138,17 @@ impl ComposerView {
                                 "ยังไม่ได้ส่งข้อความนี้".into()
                             },
                             detail: err.to_string(),
-                            retry: Some(RetryKind::SendMessage { silent }),
+                            retry: Some(RetryKind::SendMessage {
+                                chat_id: origin_chat,
+                                text: trimmed_end,
+                                mentions: saved_mentions,
+                                reply_to,
+                                images: remaining_images,
+                                silent,
+                            }),
                         });
                     }
                 }
-                let _ = input_entity;
                 cx.notify();
             });
         })
@@ -1088,8 +1157,32 @@ impl ComposerView {
 
     fn handle_retry(&mut self, retry: RetryKind, cx: &mut Context<Self>) {
         match retry {
-            RetryKind::SendMessage { silent } => self.send_current(silent, cx),
-            RetryKind::SendFiles(paths) => self.send_files(paths, false, cx),
+            RetryKind::SendMessage {
+                chat_id,
+                text,
+                mentions,
+                reply_to,
+                images,
+                silent,
+            } => {
+                if self.chat_id.as_deref() != Some(chat_id.as_str()) {
+                    return;
+                }
+                if !text.is_empty() && self.input.read(cx).text().trim_end() == text.as_str() {
+                    self.clear_input_on_next_frame = true;
+                }
+                self.dispatch_send_message(chat_id, text, mentions, reply_to, images, silent, cx);
+            }
+            RetryKind::SendFiles {
+                chat_id,
+                paths,
+                silent,
+            } => {
+                if self.chat_id.as_deref() != Some(chat_id.as_str()) {
+                    return;
+                }
+                self.dispatch_send_files(chat_id, paths, silent, cx);
+            }
         }
     }
 
@@ -1194,12 +1287,12 @@ impl ComposerView {
         }
 
         if key == "backspace" && plain && sel_empty {
-            if let Some((next_text, _next_caret, next_mentions)) =
+            if let Some((next_text, next_caret, next_mentions)) =
                 backspace_mention(&text, caret, &self.mentions)
             {
                 self.mentions = next_mentions;
                 self.input.update(cx, |inp, cx| {
-                    inp.set_text(SharedString::from(next_text), window, cx);
+                    inp.set_text_and_cursor(SharedString::from(next_text), next_caret, window, cx);
                 });
                 window.prevent_default();
                 cx.stop_propagation();
@@ -1222,12 +1315,13 @@ impl ComposerView {
             self.input.update(cx, |inp, cx| inp.clear(window, cx));
         }
         if let Some(restore) = self.restore_text.take() {
-            self.input.update(cx, |inp, cx| {
-                inp.set_text(SharedString::from(restore), window, cx);
-            });
+            let empty = self.input.read(cx).text().is_empty();
+            if empty {
+                self.input.update(cx, |inp, cx| {
+                    inp.set_text_and_cursor(SharedString::from(restore), usize::MAX, window, cx);
+                });
+            }
         }
-
-        self.input.update(cx, |inp, cx| inp.set_theme(theme, cx));
 
         let (text, caret) = {
             let inp = self.input.read(cx);
@@ -1358,8 +1452,12 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .when(disabled, |el| el.opacity(0.4))
                     .hover(|s| s.bg(theme.row_hover))
-                    .on_click(cx.listener(|_, _, _, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.disabled {
+                            return;
+                        }
                         cx.stop_propagation();
                         cx.emit(ComposerEvent::ToggleStickers);
                     }))
@@ -2106,5 +2204,29 @@ mod tests {
         let decoded = image::load_from_memory(&png).unwrap();
         assert_eq!(decoded.width(), 2);
         assert_eq!(decoded.height(), 2);
+    }
+
+    #[test]
+    fn backspace_mention_in_middle_preserves_caret_position() {
+        let mentions = vec![DraftMention {
+            mid: "u1".into(),
+            all: false,
+            label: "@อาร์ม".into(),
+        }];
+        let text = "สวัสดี @อาร์ม ไปกินข้าว";
+        let caret = text.find(" ไปกินข้าว").unwrap();
+        let (next, next_caret, kept) = backspace_mention(text, caret, &mentions).unwrap();
+        assert_eq!(next, "สวัสดี  ไปกินข้าว");
+        assert_eq!(next_caret, "สวัสดี ".len());
+        assert_eq!(&next[..next_caret], "สวัสดี ");
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn send_completion_guard_rejects_other_chat_or_stale_generation() {
+        assert!(should_apply_send_completion(Some("c1"), 3, "c1", 3));
+        assert!(!should_apply_send_completion(Some("c2"), 3, "c1", 3));
+        assert!(!should_apply_send_completion(None, 3, "c1", 3));
+        assert!(!should_apply_send_completion(Some("c1"), 4, "c1", 3));
     }
 }
