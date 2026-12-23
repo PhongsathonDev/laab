@@ -64,6 +64,26 @@ pub fn should_show_qr_hint(status: &str) -> bool {
     !status.contains("สแกน QR")
 }
 
+/// Returns `true` when login controls should block starting a new attempt.
+/// Waiting for the user to scan a displayed QR code does not lock out refreshing
+/// the QR code or switching to password sign-in.
+pub fn is_login_busy(session: &Session, method: LoginMethod, sending: bool) -> bool {
+    if sending {
+        return true;
+    }
+    match session.state.as_str() {
+        "starting" => true,
+        "logging_in" => {
+            if method == LoginMethod::Password {
+                session.qr_url.is_none()
+            } else {
+                session.qr_url.is_none() && session.pin.is_none()
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Stateful login view rendered whenever the user is not signed in.
 pub struct LoginView {
     service: LaabService,
@@ -145,7 +165,17 @@ impl LoginView {
 
     /// Updates the session snapshot pushed from `LaabApp`.
     pub fn set_session(&mut self, session: Session, cx: &mut Context<Self>) {
+        let was_authed = is_authenticated_state(&self.session.state);
+        let now_authed = is_authenticated_state(&session.state);
         self.session = session;
+        if now_authed || was_authed {
+            self.password_input.update(cx, |inp, cx| {
+                inp.clear_silent(cx);
+            });
+            if now_authed {
+                self.error = None;
+            }
+        }
         self.sync_qr_cache();
         cx.notify();
     }
@@ -170,8 +200,25 @@ impl LoginView {
         }
     }
 
-    fn start_qr_login(&mut self, cx: &mut Context<Self>) {
-        if self.sending {
+    fn switch_method(&mut self, method: LoginMethod, cx: &mut Context<Self>) {
+        if self.method == LoginMethod::Password && method != LoginMethod::Password {
+            self.password_input.update(cx, |inp, cx| {
+                inp.clear_silent(cx);
+            });
+        }
+        if self.method != method
+            && self.session.state == "logging_in"
+            && self.session.pin.is_none()
+        {
+            self.service.cancel_login();
+        }
+        self.method = method;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn start_qr_login(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        if self.sending || (!force_refresh && self.is_busy()) {
             return;
         }
         self.error = None;
@@ -232,7 +279,7 @@ impl LoginView {
     }
 
     fn is_busy(&self) -> bool {
-        matches!(self.session.state.as_str(), "starting" | "logging_in")
+        is_login_busy(&self.session, self.method, self.sending)
     }
 
     fn handle_key_down(
@@ -298,9 +345,7 @@ impl LoginView {
                     })
                     .hover(|h| h.text_color(theme.primary))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.method = LoginMethod::Qr;
-                        this.error = None;
-                        cx.notify();
+                        this.switch_method(LoginMethod::Qr, cx);
                     }))
                     .child("QR Code"),
             )
@@ -332,11 +377,9 @@ impl LoginView {
                     })
                     .hover(|h| h.text_color(theme.primary))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.method = LoginMethod::Password;
-                        this.error = None;
+                        this.switch_method(LoginMethod::Password, cx);
                         let handle = this.identifier_input.focus_handle(cx);
                         window.focus(&handle, cx);
-                        cx.notify();
                     }))
                     .child("อีเมล / เบอร์โทร"),
             )
@@ -379,7 +422,7 @@ impl LoginView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let busy = self.is_busy() || self.sending;
+        let busy = self.is_busy();
         let has_id = !self.identifier_input.read(cx).text().trim().is_empty();
         let has_pw = !self.password_input.read(cx).is_empty();
         let can_submit = !busy && has_id && has_pw;
@@ -449,7 +492,7 @@ impl LoginView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let busy = self.is_busy() || self.sending;
+        let busy = self.is_busy();
         let has_pin = self.session.pin.is_some();
         let has_qr = self.qr_cache.is_some();
         let mode_icon = match theme.mode {
@@ -619,7 +662,7 @@ impl LoginView {
                             .text_color(theme.primary)
                             .hover(|h| h.bg(theme.row_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_qr_login(cx);
+                                this.start_qr_login(true, cx);
                             }))
                             .child("รีเฟรช QR Code"),
                     )
@@ -634,11 +677,9 @@ impl LoginView {
                             .text_color(theme.secondary)
                             .hover(|h| h.bg(theme.row_hover).text_color(theme.primary))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.method = LoginMethod::Password;
-                                this.error = None;
+                                this.switch_method(LoginMethod::Password, cx);
                                 let handle = this.identifier_input.focus_handle(cx);
                                 window.focus(&handle, cx);
-                                cx.notify();
                             }))
                             .child("ใช้อีเมล / เบอร์โทร"),
                     ),
@@ -662,7 +703,7 @@ impl LoginView {
                     .text_color(rgb(0xffffff))
                     .hover(|h| if !busy { h.opacity(0.92) } else { h })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_qr_login(cx);
+                        this.start_qr_login(false, cx);
                     }))
                     .child(if busy {
                         "กำลังเตรียม QR Code…"
@@ -724,5 +765,29 @@ mod tests {
         assert!(!should_show_qr_hint("เปิด LINE บนโทรศัพท์ แล้วสแกน QR นี้"));
         assert!(should_show_qr_hint("ยังไม่ได้เข้าสู่ระบบ"));
         assert!(should_show_qr_hint(""));
+    }
+
+    #[test]
+    fn is_login_busy_does_not_lock_out_qr_refresh_or_password_tab() {
+        let mut s = Session {
+            state: "starting".into(),
+            ..Default::default()
+        };
+        assert!(is_login_busy(&s, LoginMethod::Qr, false));
+        assert!(is_login_busy(&s, LoginMethod::Password, false));
+
+        s.state = "signed_out".into();
+        assert!(!is_login_busy(&s, LoginMethod::Qr, false));
+        assert!(is_login_busy(&s, LoginMethod::Qr, true));
+
+        // Fetching QR (no qr_url yet) is busy on both tabs.
+        s.state = "logging_in".into();
+        assert!(is_login_busy(&s, LoginMethod::Qr, false));
+        assert!(is_login_busy(&s, LoginMethod::Password, false));
+
+        // Once QR URL is displayed, refresh and password submission are allowed.
+        s.qr_url = Some("https://line.me/R/au/q/abc".into());
+        assert!(!is_login_busy(&s, LoginMethod::Qr, false));
+        assert!(!is_login_busy(&s, LoginMethod::Password, false));
     }
 }

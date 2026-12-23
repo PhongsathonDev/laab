@@ -193,19 +193,10 @@ impl LaabApp {
                     app.open_chat_by_id(mid, None, window.is_window_active(), cx);
                 }
                 ProfileSheetEvent::ShareContact { mid, name } => {
-                    let msg = laab_core::model::Message {
-                        id: format!("contact-{mid}"),
-                        content_type: "CONTACT".into(),
-                        metadata: [
-                            ("mid".to_string(), mid.clone()),
-                            ("displayName".to_string(), name.clone()),
-                        ]
-                        .into_iter()
-                        .collect(),
-                        ..Default::default()
-                    };
+                    let mid = mid.clone();
+                    let name = name.clone();
                     app.forward_sheet.update(cx, |sheet, cx| {
-                        sheet.open(mid.clone(), msg, window, cx);
+                        sheet.open_contact(mid, name, window, cx);
                     });
                     cx.notify();
                 }
@@ -423,17 +414,58 @@ impl LaabApp {
         window_active: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(list) = self.service.list_chats()
-            && let Some(chat) = list.chats.into_iter().find(|c| c.id == chat_id)
-        {
-            self.active_page = RailPage::Chats;
-            self.select_chat(chat, window_active, cx);
-            if let Some(mid) = message_id {
-                self.chat_view.update(cx, |view, cx| {
-                    view.focus_message(mid, cx);
-                });
-            }
+        let Some(chat) = resolve_chat_for_open(&self.service, chat_id) else {
+            self.notify_status("ไม่พบแชทนี้", cx);
+            return;
+        };
+        self.active_page = RailPage::Chats;
+        self.select_chat(chat, window_active, cx);
+        if let Some(mid) = message_id {
+            self.chat_view.update(cx, |view, cx| {
+                view.focus_message(mid, cx);
+            });
         }
+    }
+
+    fn reset_session_ui(&mut self, cx: &mut Context<Self>) {
+        self.rail_menu_open = false;
+        self.selected_chat_id = None;
+        self.selected_chat = None;
+        self.active_page = RailPage::Chats;
+        self.set_total_unread(0);
+        self.cache_bytes = None;
+        self.status_notice = None;
+        {
+            let mut focus = self
+                .service
+                .state
+                .focus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            focus.chat = None;
+        }
+        self.chat_list_view.update(cx, |view, cx| {
+            view.set_selected_chat(None, cx);
+        });
+        self.chat_view.update(cx, |view, cx| {
+            view.set_chat(None, false, cx);
+        });
+        self.search_palette.update(cx, |view, cx| {
+            view.reset(cx);
+        });
+        self.forward_sheet.update(cx, |view, cx| {
+            view.close(cx);
+        });
+        self.profile_sheet.update(cx, |view, cx| {
+            view.close(cx);
+        });
+        self.group_sheet.update(cx, |view, cx| {
+            view.close(cx);
+        });
+        self.bookmarks_view.update(cx, |view, cx| {
+            view.clear(cx);
+        });
+        image_cache::clear_global(cx);
     }
 
     pub fn select_chat(&mut self, chat: Chat, window_active: bool, cx: &mut Context<Self>) {
@@ -486,24 +518,7 @@ impl LaabApp {
                 let my_name = session.profile.as_ref().map(|p| p.display_name.clone());
                 self.session = session.clone();
                 if !is_authenticated_state(&session.state) {
-                    self.rail_menu_open = false;
-                    self.selected_chat_id = None;
-                    self.selected_chat = None;
-                    {
-                        let mut focus = self
-                            .service
-                            .state
-                            .focus
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        focus.chat = None;
-                    }
-                    self.chat_list_view.update(cx, |view, cx| {
-                        view.set_selected_chat(None, cx);
-                    });
-                    self.chat_view.update(cx, |view, cx| {
-                        view.set_chat(None, false, cx);
-                    });
+                    self.reset_session_ui(cx);
                 }
                 self.login_view.update(cx, |view, cx| {
                     view.set_session(session, cx);
@@ -518,6 +533,9 @@ impl LaabApp {
                     }
                 });
                 if became_authed {
+                    self.bookmarks_view.update(cx, |view, cx| {
+                        view.reload(cx);
+                    });
                     self.set_total_unread(Self::compute_total_unread(&self.service));
                     if let Some(link) = self.pending_deep_link.take() {
                         laab_core::usage::hit(laab_core::usage::Action::OpenedDeepLink);
@@ -946,6 +964,7 @@ impl LaabApp {
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.rail_menu_open = false;
+        self.pending_deep_link = None;
         self.status_notice = Some("กำลังออกจากระบบ…".into());
         cx.notify();
 
@@ -1171,6 +1190,42 @@ impl Render for LaabApp {
     }
 }
 
+/// Returns `true` when `id` has the shape of a LINE user mid (`u` + 32 hex chars).
+pub fn is_line_user_mid(id: &str) -> bool {
+    id.starts_with('u') && id.len() == 33 && id[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolves `chat_id` to an existing chat row, or synthesizes a DM chat for a known
+/// user/friend (or LINE user mid) that does not yet have a row in `chats`.
+pub fn resolve_chat_for_open(service: &LaabService, chat_id: &str) -> Option<Chat> {
+    let store = service.state.store();
+    if let Ok(Some(chat)) = store.chat(chat_id) {
+        return Some(chat);
+    }
+    if let Ok(Some(user)) = store.user(chat_id) {
+        return Some(Chat {
+            id: user.mid,
+            name: if user.name.is_empty() {
+                chat_id.to_string()
+            } else {
+                user.name
+            },
+            kind: user.kind,
+            picture: user.picture,
+            ..Default::default()
+        });
+    }
+    if is_line_user_mid(chat_id) {
+        return Some(Chat {
+            id: chat_id.to_string(),
+            name: chat_id.to_string(),
+            kind: "dm".into(),
+            ..Default::default()
+        });
+    }
+    None
+}
+
 /// Checks whether demo mode is enabled via `--demo` CLI flag or `LAAB_DEMO=1`.
 pub fn is_demo_mode(args: impl IntoIterator<Item = String>, env_val: Option<&str>) -> bool {
     if args.into_iter().any(|arg| arg == "--demo") {
@@ -1195,5 +1250,56 @@ mod tests {
         assert!(is_demo_mode(["laab-ui".into()], Some("true")));
         assert!(!is_demo_mode(["laab-ui".into()], None));
         assert!(!is_demo_mode(["laab-ui".into()], Some("0")));
+    }
+
+    #[test]
+    fn resolve_chat_for_open_handles_existing_friend_mid_and_unknown() {
+        let dir = std::env::temp_dir().join(format!(
+            "laab-app-resolve-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = laab_core::paths::Paths { root: dir.clone() };
+        for sub in [dir.clone(), paths.avatars(), paths.media(), paths.stickers()] {
+            std::fs::create_dir_all(sub).unwrap();
+        }
+        let service = LaabService::with_paths(paths, true).unwrap();
+        {
+            let mut store = service.state.store();
+            store
+                .upsert_users(&[(
+                    "u_friend_only".into(),
+                    "Friend Only".into(),
+                    Some("/f.png".into()),
+                    Some("dm".into()),
+                )])
+                .unwrap();
+        }
+
+        // Existing chat resolves directly.
+        let existing = resolve_chat_for_open(&service, "c_harvest").unwrap();
+        assert_eq!(existing.id, "c_harvest");
+
+        // Friend without a row in `chats` synthesizes a DM chat.
+        let friend = resolve_chat_for_open(&service, "u_friend_only").unwrap();
+        assert_eq!(friend.id, "u_friend_only");
+        assert_eq!(friend.name, "Friend Only");
+        assert_eq!(friend.kind, "dm");
+        assert_eq!(friend.picture.as_deref(), Some("/f.png"));
+
+        // Valid LINE user mid synthesizes a DM chat even if not cached.
+        let valid_mid = "u0123456789abcdef0123456789abcdef";
+        assert!(is_line_user_mid(valid_mid));
+        let synth = resolve_chat_for_open(&service, valid_mid).unwrap();
+        assert_eq!(synth.id, valid_mid);
+        assert_eq!(synth.kind, "dm");
+
+        // Unknown non-mid ID returns None.
+        assert!(!is_line_user_mid("unknown_chat"));
+        assert!(resolve_chat_for_open(&service, "unknown_chat").is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -647,10 +647,16 @@ impl ChatListView {
         let service = self.service.clone();
         let bridge = self.bridge.clone();
         let cid = chat_id.to_string();
-        cx.spawn(async move |_this, _cx| {
-            let _ = bridge
+        cx.spawn(async move |this, cx| {
+            let res = bridge
                 .spawn(async move { service.mark_read(&cid, false).await })
                 .await;
+            if let Ok(Err(err)) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.error = Some(format!("ทำเครื่องหมายว่าอ่านแล้วไม่สำเร็จ: {err}"));
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }

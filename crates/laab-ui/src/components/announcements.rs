@@ -246,6 +246,9 @@ pub fn render_announcements_bar(
                     .text_size(px(11.5))
                     .text_color(theme.secondary)
                     .hover(|s| s.bg(theme.menu_hover).text_color(theme.badge_red))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(move |_, window, cx| {
                         on_rm(a_rm.clone(), window, cx);
                     })

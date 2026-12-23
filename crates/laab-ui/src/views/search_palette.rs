@@ -215,6 +215,23 @@ impl SearchPaletteView {
         cx.notify();
     }
 
+    /// Closes the palette and clears cached chats, query, and hits (used on sign-out).
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.loading = false;
+        self.query.clear();
+        self.hits.clear();
+        self.rows.clear();
+        self.chat_map.clear();
+        self.selected_index = 0;
+        self.error = None;
+        self.input.update(cx, |inp, cx| {
+            inp.clear_silent(cx);
+        });
+        cx.notify();
+    }
+
     /// Toggles the palette open or closed.
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open {
