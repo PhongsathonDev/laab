@@ -195,6 +195,12 @@ pub async fn download_and_verify(info: &UpdateInfo, pubkey: &str) -> Result<Down
     })
 }
 
+fn restart_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|a| !a.trim_start().to_ascii_lowercase().starts_with("laab://"))
+        .collect()
+}
+
 /// Launches the verified installer or atomically replaces the running portable executable
 /// and spawns the new process. Callers should exit the current process on `Ok(())`.
 pub fn apply_update_and_spawn(update: &DownloadedUpdate) -> Result<()> {
@@ -228,7 +234,7 @@ pub fn apply_update_and_spawn(update: &DownloadedUpdate) -> Result<()> {
     }
     let _ = std::fs::remove_file(&update.file_path);
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = restart_args(std::env::args().skip(1));
     std::process::Command::new(&current_exe)
         .args(args)
         .env(UPDATE_RESTART_WAIT_ENV, "1")
@@ -332,5 +338,16 @@ mod tests {
         assert!(is_installer_url("https://example.com/laab-installer.exe?token=1"));
         assert!(is_installer_url("https://example.com/laab.msi"));
         assert!(!is_installer_url("https://example.com/laab.exe"));
+    }
+
+    #[test]
+    fn restart_args_strips_stale_deep_links() {
+        let args = restart_args([
+            "--demo".into(),
+            "laab://chat/u123?message=m1".into(),
+            "LAAB://chat/c456".into(),
+            "--other".into(),
+        ]);
+        assert_eq!(args, vec!["--demo", "--other"]);
     }
 }

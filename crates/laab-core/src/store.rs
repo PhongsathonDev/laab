@@ -584,6 +584,25 @@ impl Store {
         Ok(())
     }
 
+    /// Looks up a single user/friend by `mid`.
+    pub fn user(&self, mid: &str) -> Result<Option<Friend>> {
+        self.db
+            .query_row(
+                "SELECT mid,name,picture,COALESCE(kind,'dm') FROM users WHERE mid=?",
+                [mid],
+                |r| {
+                    Ok(Friend {
+                        mid: r.get(0)?,
+                        name: r.get(1)?,
+                        picture: r.get(2)?,
+                        kind: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Friends and official accounts the user added, by name.
     pub fn friends(&self) -> Result<Vec<Friend>> {
         let mut stmt = self.db.prepare(
@@ -1910,6 +1929,24 @@ mod tests {
         edited.edited = true;
         s.upsert_messages(&[edited]).unwrap();
         assert_eq!(s.bookmarks(Some("u1")).unwrap()[0].text, "new text");
+    }
+
+    #[test]
+    fn user_lookup_returns_friend_or_none() {
+        let mut s = Store::memory().unwrap();
+        s.upsert_users(&[
+            ("u_new".into(), "New Friend".into(), Some("/pic.jpg".into()), None),
+            ("b_shop".into(), "Shop OA".into(), None, Some("bot".into())),
+        ])
+        .unwrap();
+        let u = s.user("u_new").unwrap().unwrap();
+        assert_eq!(u.mid, "u_new");
+        assert_eq!(u.name, "New Friend");
+        assert_eq!(u.picture.as_deref(), Some("/pic.jpg"));
+        assert_eq!(u.kind, "dm");
+        let b = s.user("b_shop").unwrap().unwrap();
+        assert_eq!(b.kind, "bot");
+        assert!(s.user("u_missing").unwrap().is_none());
     }
 
 }

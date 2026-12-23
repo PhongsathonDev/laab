@@ -176,22 +176,46 @@ impl LaabService {
         self.state.session()
     }
 
-    /// Starts the QR-code login flow in the background.
+    /// Starts the QR-code login flow in the background, cancelling any prior attempt.
     pub async fn login_qr(&self) -> Result<()> {
         let s = self.state.clone();
-        tokio::spawn(async move {
-            let _ = line::login_qr(s).await;
+        let attempt_id = s.begin_login_attempt();
+        let handle = tokio::spawn({
+            let s = s.clone();
+            async move {
+                let _ = line::login_qr_attempt(s, attempt_id).await;
+            }
         });
+        s.set_login_abort_handle(attempt_id, handle.abort_handle());
         Ok(())
     }
 
-    /// Starts the email/phone + password login flow in the background.
+    /// Starts the email/phone + password login flow in the background, cancelling any prior attempt.
     pub async fn login_email(&self, identifier: String, password: String) -> Result<()> {
         let s = self.state.clone();
-        tokio::spawn(async move {
-            let _ = line::login_password(s, identifier, password).await;
+        let attempt_id = s.begin_login_attempt();
+        let handle = tokio::spawn({
+            let s = s.clone();
+            async move {
+                let _ = line::login_password_attempt(s, identifier, password, attempt_id).await;
+            }
         });
+        s.set_login_abort_handle(attempt_id, handle.abort_handle());
         Ok(())
+    }
+
+    /// Cancels any in-flight login attempt and returns the session to signed-out if not yet signed in.
+    pub fn cancel_login(&self) {
+        if self.state.cancel_login_attempt() {
+            self.state.update_session(|s| {
+                if !matches!(s.state.as_str(), "signed_in" | "demo") {
+                    s.state = "signed_out".into();
+                    s.qr_url = None;
+                    s.pin = None;
+                    s.status = "ยังไม่ได้เข้าสู่ระบบ".into();
+                }
+            });
+        }
     }
 
     /// Signs out of the current LINE session.
@@ -597,6 +621,79 @@ impl LaabService {
         Ok(())
     }
 
+    /// Sends a built-in LINE emoji (sticon) message to `chat_id`.
+    pub async fn send_emoji(&self, chat_id: &str, emoji_id: &str) -> Result<Message> {
+        let input = crate::emoji::input(emoji_id).map_err(|e| anyhow!(e))?;
+        let text = input.text.clone().unwrap_or_default();
+        let metadata = input.content_metadata.clone();
+        let mut m = if self.state.demo {
+            local_message(&self.state, chat_id, &text, Vec::new())
+        } else {
+            let l = self
+                .state
+                .line()
+                .await
+                .ok_or_else(|| anyhow!("not_logged_in"))?;
+            let sent = l
+                .client
+                .send_message(chat_id, input)
+                .await
+                .map_err(|e| anyhow!("{}", send_failed(&self.state, usage::Action::SentText, e)))?;
+            usage::hit(usage::Action::SentText);
+            convert::message_from_json(&line::message_json(&sent.raw), &l.me, true)
+                .unwrap_or_else(|| local_message(&self.state, chat_id, &text, Vec::new()))
+        };
+        // Send responses can omit text/metadata. Preserve the native emoji locally.
+        m.chat_id = chat_id.to_string();
+        m.mine = true;
+        m.text = text;
+        m.content_type = "NONE".into();
+        m.metadata.extend(metadata);
+        if m.created_time <= 0.0 {
+            m.created_time = now_ms();
+        }
+        store_sent(&self.state, &m);
+        Ok(m)
+    }
+
+    /// Sends a bot/rich-menu postback action to `chat_id`.
+    pub async fn send_postback(
+        &self,
+        chat_id: &str,
+        message_id: Option<&str>,
+        data: &str,
+        display_text: Option<&str>,
+    ) -> Result<()> {
+        if self.state.demo {
+            bail!("ต้องเข้าสู่ระบบ LINE ก่อน");
+        }
+        let l = self
+            .state
+            .line()
+            .await
+            .ok_or_else(|| anyhow!("not_logged_in"))?;
+        let url = if line_rs::client::postback::is_postback_url(data) {
+            data.to_string()
+        } else {
+            let mut p = line_rs::client::postback::Postback::new(data);
+            p.display_text = display_text.map(str::to_string);
+            p.url()
+        };
+        l.client
+            .base
+            .talk()
+            .send_postback(line_rs::tv!({
+                "request": {
+                    "to": chat_id,
+                    "messageId": message_id,
+                    "url": url,
+                }
+            }))
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(())
+    }
+
     /// Sets (`Some`) or removes (`None`) the current user's reaction.
     pub async fn react(
         &self,
@@ -675,6 +772,23 @@ impl LaabService {
             bail!("ต้องเข้าสู่ระบบ LINE ก่อน");
         }
         let failed = actions::forward(&self.state, chat_id, message_id, to).await;
+        Ok(failed
+            .into_iter()
+            .map(|(chat_id, error)| SendFailure { chat_id, error })
+            .collect())
+    }
+
+    /// Shares a contact card with one or more chats, returning any failures.
+    pub async fn share_contact(
+        &self,
+        mid: &str,
+        name: &str,
+        to: &[String],
+    ) -> Result<Vec<SendFailure>> {
+        if self.state.demo {
+            bail!("ต้องเข้าสู่ระบบ LINE ก่อน");
+        }
+        let failed = actions::share_contact(&self.state, mid, name, to).await;
         Ok(failed
             .into_iter()
             .map(|(chat_id, error)| SendFailure { chat_id, error })

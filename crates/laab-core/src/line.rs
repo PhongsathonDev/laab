@@ -128,6 +128,16 @@ fn token_dead(text: &str) -> bool {
 
 const EXPIRED: &str = "session หมดอายุ เข้าสู่ระบบใหม่";
 
+/// Drop session-scoped in-memory caches so data never leaks across accounts.
+fn clear_session_caches(state: &AppState) {
+    crate::actions::clear_calendar_caches(state);
+    state
+        .members_loaded
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// The session `line` belongs to is over: stop it, forget the token and
 /// show the login screen. The cache and the E2EE keys stay for the next
 /// login. Does nothing if another login has replaced `line` already.
@@ -141,6 +151,7 @@ async fn session_ended(state: Arc<AppState>, line: Arc<Line>, status: &str) {
     }
     line.stop();
     clear_auth(&state);
+    clear_session_caches(&state);
     state.update_session(|s| {
         *s = crate::model::Session {
             state: "signed_out".into(),
@@ -206,6 +217,7 @@ pub async fn start(state: Arc<AppState>) {
         });
         return;
     };
+    let attempt_id = state.begin_login_attempt();
     let device: Device = device
         .and_then(|d| d.parse().ok())
         .unwrap_or(DEFAULT_DEVICE);
@@ -215,8 +227,18 @@ pub async fn start(state: Arc<AppState>) {
     });
     let storage = open_storage(&state);
     match login_with_auth_token(&token, InitOptions::new(device).storage(storage)).await {
-        Ok(client) => connected(state, client, device).await,
+        Ok(client) => {
+            if !state.is_login_attempt_current(attempt_id) {
+                return;
+            }
+            connected_attempt(state.clone(), client, device, attempt_id).await;
+            state.finish_login_attempt(attempt_id);
+        }
         Err(e) => {
+            if !state.is_login_attempt_current(attempt_id) {
+                return;
+            }
+            state.finish_login_attempt(attempt_id);
             if auth_error(&e) {
                 clear_auth(&state);
             }
@@ -246,6 +268,14 @@ fn clear_auth(state: &AppState) {
 }
 
 pub async fn login_qr(state: Arc<AppState>) -> Result<()> {
+    let attempt_id = state.begin_login_attempt();
+    login_qr_attempt(state, attempt_id).await
+}
+
+pub async fn login_qr_attempt(state: Arc<AppState>, attempt_id: u64) -> Result<()> {
+    if !state.is_login_attempt_current(attempt_id) {
+        return Ok(());
+    }
     let storage = open_storage(&state);
     state.update_session(|s| {
         s.state = "logging_in".into();
@@ -257,6 +287,9 @@ pub async fn login_qr(state: Arc<AppState>) -> Result<()> {
     let result = login_with_qr(
         InitOptions::new(DEFAULT_DEVICE).storage(storage),
         move |url| {
+            if !a.is_login_attempt_current(attempt_id) {
+                return;
+            }
             a.update_session(|s| {
                 s.qr_url = Some(url);
                 s.pin = None;
@@ -264,6 +297,9 @@ pub async fn login_qr(state: Arc<AppState>) -> Result<()> {
             })
         },
         move |pin| {
+            if !b.is_login_attempt_current(attempt_id) {
+                return;
+            }
             b.update_session(|s| {
                 s.pin = Some(pin);
                 s.status = "ใส่รหัสนี้ใน LINE บนโทรศัพท์".into();
@@ -271,17 +307,23 @@ pub async fn login_qr(state: Arc<AppState>) -> Result<()> {
         },
     )
     .await;
+    if !state.is_login_attempt_current(attempt_id) {
+        return Ok(());
+    }
     match result {
         Ok(client) => {
-            connected(state.clone(), client, DEFAULT_DEVICE).await;
-            analytics::send(
-                &state.store(),
-                state.demo,
-                analytics::Event::SignedIn(analytics::Login::Qr),
-            );
+            if connected_attempt(state.clone(), client, DEFAULT_DEVICE, attempt_id).await {
+                state.finish_login_attempt(attempt_id);
+                analytics::send(
+                    &state.store(),
+                    state.demo,
+                    analytics::Event::SignedIn(analytics::Login::Qr),
+                );
+            }
             Ok(())
         }
         Err(e) => {
+            state.finish_login_attempt(attempt_id);
             analytics::failed_with(
                 &state.store(),
                 state.demo,
@@ -308,6 +350,19 @@ pub async fn login_password(
     identifier: String,
     password: String,
 ) -> Result<()> {
+    let attempt_id = state.begin_login_attempt();
+    login_password_attempt(state, identifier, password, attempt_id).await
+}
+
+pub async fn login_password_attempt(
+    state: Arc<AppState>,
+    identifier: String,
+    password: String,
+    attempt_id: u64,
+) -> Result<()> {
+    if !state.is_login_attempt_current(attempt_id) {
+        return Ok(());
+    }
     let storage = open_storage(&state);
     state.update_session(|s| {
         s.state = "logging_in".into();
@@ -322,6 +377,9 @@ pub async fn login_password(
         &password,
         None,
         move |code| {
+            if !pin.is_login_attempt_current(attempt_id) {
+                return;
+            }
             pin.update_session(|s| {
                 s.pin = Some(code);
                 s.status = "ใส่รหัสนี้ใน LINE บนโทรศัพท์".into();
@@ -329,17 +387,23 @@ pub async fn login_password(
         },
     )
     .await;
+    if !state.is_login_attempt_current(attempt_id) {
+        return Ok(());
+    }
     match result {
         Ok(client) => {
-            connected(state.clone(), client, Device::DesktopWin).await;
-            analytics::send(
-                &state.store(),
-                state.demo,
-                analytics::Event::SignedIn(analytics::Login::Password),
-            );
+            if connected_attempt(state.clone(), client, Device::DesktopWin, attempt_id).await {
+                state.finish_login_attempt(attempt_id);
+                analytics::send(
+                    &state.store(),
+                    state.demo,
+                    analytics::Event::SignedIn(analytics::Login::Password),
+                );
+            }
             Ok(())
         }
         Err(e) => {
+            state.finish_login_attempt(attempt_id);
             analytics::failed_with(
                 &state.store(),
                 state.demo,
@@ -357,6 +421,7 @@ pub async fn login_password(
 }
 
 pub async fn logout(state: Arc<AppState>) {
+    state.cancel_login_attempt();
     if let Some(line) = state.line.write().await.take() {
         // Stopped first, so a refresh or kick-out during logout isn't
         // handled as a session of its own.
@@ -368,6 +433,7 @@ pub async fn logout(state: Arc<AppState>) {
         }
     }
     clear_auth(&state);
+    clear_session_caches(&state);
     let _ = state.store().session_clear();
     crate::analytics::signed_out(&state.store(), state.demo);
     if let Err(e) = crate::cache::clear(&state) {
@@ -388,15 +454,12 @@ fn save_token(state: &AppState, token: &str, device: Device) {
     }
 }
 
-async fn connected(state: Arc<AppState>, client: Client, device: Device) {
-    if let Some(t) = client.auth_token() {
-        save_token(&state, &t, device);
-    }
-    let profile = client
-        .base
-        .profile()
-        .map(|p| p.to_json())
-        .unwrap_or(Json::Null);
+async fn connected_attempt(
+    state: Arc<AppState>,
+    client: Client,
+    device: Device,
+    attempt_id: u64,
+) -> bool {
     let me = client.mid().unwrap_or_default();
     let line = Arc::new(Line {
         client: client.clone(),
@@ -409,9 +472,23 @@ async fn connected(state: Arc<AppState>, client: Client, device: Device) {
         resync_pending: AtomicBool::new(false),
         retrying: AtomicBool::new(false),
     });
-    if let Some(old) = state.line.write().await.replace(line.clone()) {
-        old.stop();
+    {
+        let mut current = state.line.write().await;
+        if !state.is_login_attempt_current(attempt_id) {
+            return false;
+        }
+        if let Some(old) = current.replace(line.clone()) {
+            old.stop();
+        }
     }
+    if let Some(t) = client.auth_token() {
+        save_token(&state, &t, device);
+    }
+    let profile = client
+        .base
+        .profile()
+        .map(|p| p.to_json())
+        .unwrap_or(Json::Null);
     let display_name = profile["displayName"].as_str().unwrap_or("").to_string();
     let picture = str_of(&profile["picturePath"]);
     {
@@ -477,6 +554,7 @@ async fn connected(state: Arc<AppState>, client: Client, device: Device) {
         }
         crate::actions::prefetch_calendars(&s, None).await;
     });
+    true
 }
 
 /// Read the account's settings (LINE's, shared by every device): the
@@ -1332,7 +1410,13 @@ pub fn contacts_from(json: &Json) -> Vec<ContactInfo> {
 /// Contacts by mid: `getContactsV3` on RelationService, then the legacy
 /// `getContacts` / `getContactsV2` for a chunk V3 refuses.
 pub async fn fetch_contacts(line: &Line, mids: &[String]) -> Vec<ContactInfo> {
+    fetch_contacts_checked(line, mids).await.0
+}
+
+/// Like [`fetch_contacts`], also returning whether every chunk succeeded.
+async fn fetch_contacts_checked(line: &Line, mids: &[String]) -> (Vec<ContactInfo>, bool) {
     let mut out = Vec::new();
+    let mut complete = true;
     for chunk in mids.chunks(50) {
         match line.client.base.relation().get_contacts_v3(chunk, None).await {
             Ok(v) => {
@@ -1351,12 +1435,15 @@ pub async fn fetch_contacts(line: &Line, mids: &[String]) -> Vec<ContactInfo> {
                 tracing::warn!("getContacts: {e}");
                 match talk.get_contacts_v2(chunk).await {
                     Ok(v) => out.extend(contacts_from(&v.to_json())),
-                    Err(e) => tracing::warn!("getContactsV2: {e}"),
+                    Err(e) => {
+                        tracing::warn!("getContactsV2: {e}");
+                        complete = false;
+                    }
                 }
             }
         }
     }
-    out
+    (out, complete)
 }
 
 /// Every friend's mid, users and official accounts, from RelationService;
@@ -1607,7 +1694,7 @@ pub async fn refresh_chats(state: &Arc<AppState>, full: bool) -> Result<()> {
             mids.push(mid.clone());
         }
     }
-    let contacts = fetch_contacts(&line, &mids).await;
+    let (contacts, contacts_complete) = fetch_contacts_checked(&line, &mids).await;
     {
         let mut store = state.store();
         let users: Vec<_> = contacts
@@ -1622,7 +1709,9 @@ pub async fn refresh_chats(state: &Arc<AppState>, full: bool) -> Result<()> {
             })
             .collect();
         logged("saving contacts", store.upsert_users(&users));
-        if let Some(friends) = &friends {
+        if let Some(friends) = &friends
+            && contacts_complete
+        {
             let listed: HashSet<&str> = friends.iter().map(String::as_str).collect();
             let current: Vec<String> = contacts
                 .iter()
@@ -1658,7 +1747,7 @@ pub async fn refresh_chats(state: &Arc<AppState>, full: bool) -> Result<()> {
             tv!({"request": {"withMemberChats": true, "withInvitedChats": true}, "syncReason": "INTERNAL"}),
         )
         .await;
-    let groups_ok = joined.is_ok();
+    let mut groups_ok = joined.is_ok();
     if let Ok(joined) = joined {
         let mids_of = |key: &str| -> Vec<String> {
             joined[key]
@@ -1682,7 +1771,14 @@ pub async fn refresh_chats(state: &Arc<AppState>, full: bool) -> Result<()> {
                     with_members: Some(true),
                 })
                 .await;
-            let Ok(res) = res else { continue };
+            let res = match res {
+                Ok(res) => res,
+                Err(e) => {
+                    tracing::warn!("getChats chunk failed: {e}");
+                    groups_ok = false;
+                    continue;
+                }
+            };
             for raw in res["chats"].as_list().unwrap_or_default() {
                 let json = raw.to_json();
                 let Some(mid) = str_of(&json["chatMid"]) else {
@@ -1826,6 +1922,10 @@ pub fn needs_history_sync(activity: f64, synced: Option<f64>) -> bool {
     }
 }
 
+fn is_same_line(current: Option<&Arc<Line>>, expected: &Arc<Line>) -> bool {
+    current.is_some_and(|c| Arc::ptr_eq(c, expected))
+}
+
 async fn sync_history(state: &Arc<AppState>, full: bool) {
     let Some(line) = state.line().await else {
         return;
@@ -1847,7 +1947,7 @@ async fn sync_history(state: &Arc<AppState>, full: bool) {
     };
     let total = queue.len();
     for (i, (chat, activity)) in queue.into_iter().enumerate() {
-        if state.line().await.is_none() {
+        if !is_same_line(state.line().await.as_ref(), &line) {
             break;
         }
         state.update_session(|s| {
@@ -1861,11 +1961,13 @@ async fn sync_history(state: &Arc<AppState>, full: bool) {
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
-    state.update_session(|s| {
-        s.sync_done = total;
-        s.sync_total = 0;
-        s.status = "เชื่อม LINE แล้ว".into();
-    });
+    if is_same_line(state.line().await.as_ref(), &line) {
+        state.update_session(|s| {
+            s.sync_done = total;
+            s.sync_total = 0;
+            s.status = "เชื่อม LINE แล้ว".into();
+        });
+    }
     line.syncing.store(false, Ordering::SeqCst);
 }
 
@@ -2349,5 +2451,21 @@ mod tests {
         assert!(kicked_out(&talk("AUTHENTICATION_FAILED")));
         assert!(kicked_out(&talk("NOT_AUTHORIZED_DEVICE")));
         assert!(!kicked_out(&talk("MUST_REFRESH_V3_TOKEN")));
+    }
+
+    #[test]
+    fn clear_session_caches_clears_members_and_calendars() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths { root: dir.path().to_path_buf() };
+        let store = crate::store::Store::open(&paths.database(), None).unwrap();
+        let state = AppState::new(crate::events::EventBus::new(16), paths, true, store);
+        state.members_loaded.lock().unwrap().insert("c1".into(), 1.0);
+        state.calendars.lock().unwrap().insert(
+            "c1".into(),
+            (0.0, crate::actions::AllCalendars { calendars: vec![], events: vec![] }),
+        );
+        clear_session_caches(&state);
+        assert!(state.members_loaded.lock().unwrap().is_empty());
+        assert!(state.calendars.lock().unwrap().is_empty());
     }
 }

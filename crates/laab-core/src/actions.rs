@@ -1597,6 +1597,20 @@ fn shown_calendars(all: Vec<cal::Calendar>) -> Vec<cal::Calendar> {
 /// Chats whose calendar is known to exist this session.
 static CHAT_CALENDARS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Clear session-scoped calendar caches so events and calendar existence
+/// flags never leak across accounts in the same process.
+pub(crate) fn clear_calendar_caches(state: &AppState) {
+    state
+        .calendars
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    CHAT_CALENDARS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// Makes sure a chat has a calendar before the first write to it, as LINE
 /// does (GetChatCalendar, then CreateChatCalendar). The user's own
 /// calendars (`cal:`) always exist.
@@ -2298,5 +2312,22 @@ mod tests {
         assert!(refused(talk("MESSAGE_NOT_EDITABLE_TIMELIMIT")).to_string().contains("เลยเวลา"));
         assert!(refused(talk("MESSAGE_NOT_DESTRUCTIBLE")).to_string().contains("24 ชั่วโมง"));
         assert!(refused(talk("NOT_A_MEMBER")).to_string().contains("NOT_A_MEMBER"));
+    }
+
+    #[test]
+    fn clear_calendar_caches_empties_both_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths { root: dir.path().to_path_buf() };
+        let store = crate::store::Store::open(&paths.database(), None).unwrap();
+        let state = AppState::new(crate::events::EventBus::new(16), paths, true, store);
+        state.calendars.lock().unwrap().insert(
+            ALL_CALENDARS.into(),
+            (0.0, AllCalendars { calendars: vec![], events: vec![] }),
+        );
+        CHAT_CALENDARS.lock().unwrap().push("c-test-clear".into());
+
+        clear_calendar_caches(&state);
+        assert!(state.calendars.lock().unwrap().is_empty());
+        assert!(!CHAT_CALENDARS.lock().unwrap().iter().any(|c| c == "c-test-clear"));
     }
 }

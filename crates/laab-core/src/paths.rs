@@ -103,17 +103,11 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rename `from` onto `to`, replacing an existing destination cleanly on Windows.
+/// Rename `from` onto `to`, replacing an existing destination without
+/// deleting `to` first (which can permanently lose `to` on Windows if a
+/// handle is still open on it).
 pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(_) if to.exists() => {
-            fs::remove_file(to)?;
-            fs::rename(from, to)
-        }
-        Err(e) => Err(e),
-    }
+    fs::rename(from, to)
 }
 
 /// Write a file through a temp file and rename, mode 0600 on Unix.
@@ -151,5 +145,30 @@ mod tests {
         write_private(&file, b"second").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"second");
         assert!(!file.with_extension("tmp").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_file_never_loses_target_when_open() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("orig.bin");
+        let tmp = dir.path().join("new.tmp");
+        fs::write(&target, b"original").unwrap();
+        fs::write(&tmp, b"replacement").unwrap();
+
+        let mut held = fs::File::open(&target).unwrap();
+        let res = replace_file(&tmp, &target);
+        let mut held_bytes = Vec::new();
+        held.read_to_end(&mut held_bytes).unwrap();
+        drop(held);
+
+        assert_eq!(held_bytes, b"original");
+        match res {
+            // NTFS POSIX rename semantics: target atomically switched to new file.
+            Ok(()) => assert_eq!(fs::read(&target).unwrap(), b"replacement"),
+            // Volumes/handles that refuse rename: original target must stay intact.
+            Err(_) => assert_eq!(fs::read(&target).unwrap(), b"original"),
+        }
     }
 }

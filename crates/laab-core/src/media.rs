@@ -286,17 +286,83 @@ pub fn extension_of(head: &[u8]) -> &'static str {
     }
 }
 
-/// A file name as the user sees it, safe to save under: only `/` and `:`
-/// (the path separators of macOS) become `_`, so the extension stays.
+/// A file name as the user sees it, safe to save under on macOS and Windows:
+/// path separators, Windows-forbidden characters, and ASCII control chars
+/// become `_`; trailing dots/spaces are stripped; Windows reserved device
+/// names are prefixed with `_`.
 pub fn clean_file_name(name: &str) -> String {
     let clean: String = name
         .chars()
-        .map(|c| if matches!(c, '/' | ':' | '\0') { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                || c.is_ascii_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    match clean.trim() {
-        "" | "." | ".." => "file".into(),
-        _ => clean,
+    let trimmed = clean.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return "file".into();
     }
+    if is_windows_reserved(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Join `name` onto `dir`, ensuring `name` is a single normal path component
+/// with no traversal, root, or prefix and that the result stays inside `dir`.
+pub fn safe_dest_path(dir: &Path, name: &str) -> Result<PathBuf> {
+    if name.contains(['/', '\\', '\0']) {
+        return Err(anyhow!("invalid file name"));
+    }
+    let p = Path::new(name);
+    let mut comps = p.components();
+    let single_normal = matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !single_normal {
+        return Err(anyhow!("invalid file name"));
+    }
+    let target = dir.join(p);
+    if target.parent() != Some(dir) {
+        return Err(anyhow!("invalid file name"));
+    }
+    Ok(target)
 }
 
 /// The name to save a message's attachment under: its own file name, or
@@ -679,7 +745,8 @@ pub async fn download_file(
         .filter(|n| !n.is_empty() && !n.starts_with('['))
         .unwrap_or_else(|| format!("file.{}", extension_of(file.head())));
     let clean = clean_file_name(&name);
-    let path = file.finish_as(&dir.join(format!("{}.{clean}", safe_name(id))))?;
+    let dest = safe_dest_path(&dir, &format!("{}.{clean}", safe_name(id)))?;
+    let path = file.finish_as(&dest)?;
     crate::cache::schedule_trim(state);
     state
         .store()
@@ -727,7 +794,24 @@ mod tests {
         assert_eq!(clean_file_name("report v2.pdf"), "report v2.pdf");
         assert_eq!(clean_file_name("a/b:c.tar.gz"), "a_b_c.tar.gz");
         assert_eq!(clean_file_name(".."), "file");
+        assert_eq!(clean_file_name("..."), "file");
+        assert_eq!(clean_file_name("  . "), "file");
+        assert_eq!(clean_file_name("..\\..\\Desktop\\payload.exe"), ".._.._Desktop_payload.exe");
+        assert_eq!(clean_file_name("bad<>\"|?*\x01\x1f\x7fname.txt. "), "bad_________name.txt");
+        assert_eq!(clean_file_name("CON"), "_CON");
+        assert_eq!(clean_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(clean_file_name("com1.tar.gz"), "_com1.tar.gz");
+        assert_eq!(clean_file_name("LPT9 .log"), "_LPT9 .log");
+        assert_eq!(clean_file_name("console.txt"), "console.txt");
         let dir = tempfile::tempdir().unwrap();
+        assert!(safe_dest_path(dir.path(), "ok.txt").is_ok());
+        for bad in ["", ".", "..", "../a", "..\\a", "/etc/passwd", "\\a", "a/b", "a\\b", "a\0b"] {
+            assert!(safe_dest_path(dir.path(), bad).is_err(), "expected err for {bad:?}");
+        }
+        #[cfg(windows)]
+        for bad in ["C:\\evil.exe", "C:evil.exe"] {
+            assert!(safe_dest_path(dir.path(), bad).is_err(), "expected err for {bad:?}");
+        }
         let full = dir.path().join("7.full");
         std::fs::write(&full, b"\x89PNG\r\n\x1a\nrest").unwrap();
         assert_eq!(save_name(None, "7", &full), "LINE_7.png");

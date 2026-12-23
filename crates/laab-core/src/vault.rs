@@ -253,7 +253,7 @@ impl Writer {
             fs::create_dir_all(dir)?;
         }
         // Its own temp file: two downloads of one file may overlap.
-        let tmp = path.with_file_name(format!("{}.{:08x}.tmp", file_name(path), OsRng.next_u32()));
+        let tmp = temp_path(path);
         let mut out = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -427,22 +427,25 @@ pub fn is_temp(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "tmp")
 }
 
+fn temp_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!("{}.{:08x}.tmp", file_name(path), OsRng.next_u32()))
+}
+
 fn write_atomic(path: &Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    // Unique per target, unlike `with_extension`, which maps `7.preview`
-    // and `7.full` to the same `7.tmp`.
-    let tmp = path.with_file_name(format!("{}.tmp", file_name(path)));
+    // Unique per call: concurrent writes to the same target must not share a temp file.
+    let tmp = temp_path(path);
     let result = (|| {
         let mut out = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode_private()
             .open(&tmp)?;
         fill(&mut out)?;
         out.flush()?;
+        drop(out);
         crate::paths::replace_file(&tmp, path)?;
         Ok(())
     })();
@@ -483,9 +486,26 @@ pub fn encrypt_existing(dirs: &[PathBuf]) -> Result<usize> {
             if meta.len() == 0 {
                 continue;
             }
-            let mut src = File::open(&path)?;
-            write_atomic(&path, |out| seal(c, &mut src, meta.len(), out))
-                .with_context(|| format!("encrypt {}", path.display()))?;
+            let tmp = temp_path(&path);
+            let result = (|| {
+                let mut src = File::open(&path)?;
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode_private()
+                    .open(&tmp)?;
+                seal(c, &mut src, meta.len(), &mut out)?;
+                out.flush()?;
+                // Close both handles before renaming over `path` on Windows.
+                drop(out);
+                drop(src);
+                crate::paths::replace_file(&tmp, &path)?;
+                Ok::<(), anyhow::Error>(())
+            })();
+            if let Err(e) = result {
+                let _ = fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("encrypt {}", path.display()));
+            }
             if let Ok(modified) = meta.modified() {
                 let _ = touch_at(&path, modified);
             }
@@ -680,5 +700,27 @@ mod tests {
         assert!(!f.is_encrypted());
         assert_eq!(f.head(3).unwrap(), b"\xff\xd8\xff");
         assert_eq!(f.read_range(3, 6).unwrap(), b"jpeg");
+    }
+
+    #[test]
+    fn temp_paths_are_unique_per_call() {
+        let path = Path::new("cache/media/7.full");
+        let a = temp_path(path);
+        let b = temp_path(path);
+        assert_ne!(a, b);
+        assert!(is_temp(&a));
+        assert!(is_temp(&b));
+        assert_eq!(a.parent(), path.parent());
+    }
+
+    #[test]
+    fn write_atomic_succeeds_even_with_stale_dot_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("item.bin");
+        let stale = dir.path().join("item.bin.tmp");
+        fs::write(&stale, b"stale").unwrap();
+        write_atomic(&path, |out| Ok(out.write_all(b"fresh")?)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"fresh");
+        assert_eq!(fs::read(&stale).unwrap(), b"stale");
     }
 }

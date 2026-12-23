@@ -631,21 +631,21 @@ fn image(data: &[u8], path: &Path, caption: String) -> R<Vec<Value>> {
     ])
 }
 
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
+fn unique_path(dir: &Path, name: &str) -> R<PathBuf> {
+    let first = crate::media::safe_dest_path(dir, name).map_err(err)?;
     if !first.exists() {
-        return first;
+        return Ok(first);
     }
     let p = Path::new(name);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = p.extension().and_then(|s| s.to_str());
-    (2..)
+    Ok((2..)
         .map(|i| match ext {
             Some(e) => dir.join(format!("{stem} ({i}).{e}")),
             None => dir.join(format!("{stem} ({i})")),
         })
         .find(|p| !p.exists())
-        .unwrap_or(first)
+        .unwrap_or(first))
 }
 
 fn check_files(paths: &[String]) -> R<()> {
@@ -1193,7 +1193,7 @@ async fn run(ctx: &Ctx, name: &str, args: &Value, trace: &mut Trace) -> R<Vec<Va
                 .await
                 .map_err(err)?;
             let name = crate::media::save_name(m.file_name.as_deref(), &m.id, &cached);
-            let target = unique_path(&dest, &name);
+            let target = unique_path(&dest, &name)?;
             let data = crate::vault::read(&cached).map_err(err)?;
             std::fs::write(&target, data).map_err(err)?;
             Ok(text(json!({ "path": target.to_string_lossy() })))
@@ -1862,7 +1862,12 @@ mod tests {
     fn unique_path_counts_up() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.pdf"), b"").unwrap();
-        assert_eq!(unique_path(dir.path(), "a.pdf"), dir.path().join("a (2).pdf"));
-        assert_eq!(unique_path(dir.path(), "b.pdf"), dir.path().join("b.pdf"));
+        assert_eq!(unique_path(dir.path(), "a.pdf").unwrap(), dir.path().join("a (2).pdf"));
+        assert_eq!(unique_path(dir.path(), "b.pdf").unwrap(), dir.path().join("b.pdf"));
+        assert!(unique_path(dir.path(), "..\\evil.exe").is_err());
+        assert!(unique_path(dir.path(), "../evil.exe").is_err());
+        assert!(unique_path(dir.path(), "sub/file.txt").is_err());
+        #[cfg(windows)]
+        assert!(unique_path(dir.path(), "C:\\evil.exe").is_err());
     }
 }

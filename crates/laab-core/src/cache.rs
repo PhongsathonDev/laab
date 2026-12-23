@@ -267,4 +267,25 @@ mod tests {
         std::fs::write(&a, b"x").unwrap();
         assert_eq!(unique(&a), dir.path().join("a (2).jpg"));
     }
+
+    #[test]
+    fn plain_copy_decrypts_encrypted_cache_file() {
+        const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        vault::init(Some(KEY));
+        let dir = tempfile::tempdir().unwrap();
+        let enc = dir.path().join("42.report.pdf");
+        let payload = b"%PDF-1.7 secret attachment";
+        vault::write(&enc, payload).unwrap();
+        assert!(vault::is_encrypted(&enc));
+
+        let copy = plain_copy(&enc).unwrap();
+        assert_ne!(copy, enc);
+        assert_eq!(copy.file_name().and_then(|n| n.to_str()), Some("report.pdf"));
+        assert_eq!(std::fs::read(&copy).unwrap(), payload);
+        clear_open_copies();
+
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, b"plain").unwrap();
+        assert_eq!(plain_copy(&plain).unwrap(), plain);
+    }
 }
