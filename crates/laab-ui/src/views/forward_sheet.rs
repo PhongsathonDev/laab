@@ -25,6 +25,27 @@ pub enum ForwardSheetEvent {
     Notice(String),
 }
 
+/// Item being sent through [`ForwardSheetView`].
+#[derive(Debug, Clone)]
+pub enum ForwardPayload {
+    Message {
+        source_chat_id: String,
+        message: Message,
+    },
+    Contact {
+        mid: String,
+        name: String,
+    },
+}
+
+/// Human-readable description of a forward payload.
+pub fn describe_forward_payload(payload: &ForwardPayload) -> String {
+    match payload {
+        ForwardPayload::Message { message, .. } => describe_forward_message(message),
+        ForwardPayload::Contact { name, .. } => format!("ผู้ติดต่อ: {name}"),
+    }
+}
+
 /// Human-readable description of a forwarded message.
 pub fn describe_forward_message(m: &Message) -> String {
     if m.content_type == "FILE"
@@ -75,12 +96,12 @@ pub fn filter_forward_chats(chats: &[Chat], query: &str) -> Vec<Chat> {
 pub struct ForwardSheetView {
     service: LaabService,
     bridge: TokioBridge,
-    source_chat_id: Option<String>,
-    message: Option<Message>,
+    payload: Option<ForwardPayload>,
     chats: Vec<Chat>,
     picked: HashSet<String>,
     search_input: Entity<TextInput>,
     sending: bool,
+    request_seq: u64,
 }
 
 impl EventEmitter<ForwardSheetEvent> for ForwardSheetView {}
@@ -98,12 +119,12 @@ impl ForwardSheetView {
         Self {
             service,
             bridge,
-            source_chat_id: None,
-            message: None,
+            payload: None,
             chats: Vec::new(),
             picked: HashSet::new(),
             search_input,
             sending: false,
+            request_seq: 0,
         }
     }
 
@@ -114,8 +135,34 @@ impl ForwardSheetView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.source_chat_id = Some(source_chat_id);
-        self.message = Some(message);
+        self.open_payload(
+            ForwardPayload::Message {
+                source_chat_id,
+                message,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_contact(
+        &mut self,
+        mid: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_payload(ForwardPayload::Contact { mid, name }, window, cx);
+    }
+
+    fn open_payload(
+        &mut self,
+        payload: ForwardPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.payload = Some(payload);
         self.picked.clear();
         self.sending = false;
         self.chats = self
@@ -132,8 +179,9 @@ impl ForwardSheetView {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
-        self.source_chat_id = None;
-        self.message = None;
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.payload = None;
+        self.chats.clear();
         self.picked.clear();
         self.sending = false;
         cx.emit(ForwardSheetEvent::Close);
@@ -151,12 +199,10 @@ impl ForwardSheetView {
         if self.sending || self.picked.is_empty() {
             return;
         }
-        let Some(chat_id) = self.source_chat_id.clone() else {
+        let Some(payload) = self.payload.clone() else {
             return;
         };
-        let Some(msg) = self.message.clone() else {
-            return;
-        };
+        let seq = self.request_seq;
         let targets: Vec<String> = self.picked.iter().cloned().collect();
         let chat_names: Vec<(String, String)> = self
             .chats
@@ -181,12 +227,25 @@ impl ForwardSheetView {
 
         cx.spawn(async move |this, cx| {
             let result = bridge
-                .spawn(async move { service.forward(&chat_id, &msg.id, &targets).await })
+                .spawn(async move {
+                    match payload {
+                        ForwardPayload::Message {
+                            source_chat_id,
+                            message,
+                        } => service.forward(&source_chat_id, &message.id, &targets).await,
+                        ForwardPayload::Contact { mid, name } => {
+                            service.share_contact(&mid, &name, &targets).await
+                        }
+                    }
+                })
                 .await
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
 
             let _ = this.update(cx, |view, cx| {
+                if view.request_seq != seq {
+                    return;
+                }
                 view.sending = false;
                 match result {
                     Ok(failed) if failed.is_empty() => {
@@ -225,8 +284,8 @@ impl ForwardSheetView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let msg = self.message.as_ref()?;
-        let desc = describe_forward_message(msg);
+        let payload = self.payload.as_ref()?;
+        let desc = describe_forward_payload(payload);
         let query = self.search_input.read(cx).text().to_string();
         let shown = filter_forward_chats(&self.chats, &query);
         let picked_count = self.picked.len();
@@ -515,5 +574,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(describe_forward_message(&multiline), "แถว 1 แถว 2 แถว 3");
+    }
+
+    #[test]
+    fn describes_contact_and_message_payloads() {
+        let contact = ForwardPayload::Contact {
+            mid: "u_alice".into(),
+            name: "Alice".into(),
+        };
+        assert_eq!(describe_forward_payload(&contact), "ผู้ติดต่อ: Alice");
+
+        let msg = ForwardPayload::Message {
+            source_chat_id: "c1".into(),
+            message: Message {
+                content_type: "IMAGE".into(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(describe_forward_payload(&msg), "รูปภาพ");
     }
 }

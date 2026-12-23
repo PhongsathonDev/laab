@@ -96,6 +96,16 @@ pub enum ProfileSheetEvent {
     Notice(String),
 }
 
+/// Returns `true` when an async mutation callback still matches the open profile sheet.
+fn is_current_profile_sheet(
+    current_seq: u64,
+    captured_seq: u64,
+    target: Option<&ProfileTarget>,
+    expected_mid: &str,
+) -> bool {
+    current_seq == captured_seq && target.is_some_and(|t| t.mid == expected_mid)
+}
+
 /// Modal profile card view.
 pub struct ProfileSheetView {
     service: LaabService,
@@ -304,6 +314,9 @@ impl ProfileSheetView {
                 self.run_set_blocked(target.mid, false, cx);
             }
             ProfileActionKind::AddFriend => {
+                if self.busy {
+                    return;
+                }
                 let Some(via) = target.via else {
                     return;
                 };
@@ -316,10 +329,12 @@ impl ProfileSheetView {
                     return;
                 }
                 self.busy = true;
+                let seq = self.request_seq;
                 cx.notify();
                 let state = self.service.state.clone();
                 let bridge = self.bridge.clone();
                 let mid = target.mid;
+                let expected_mid = mid.clone();
                 cx.spawn(async move |this, cx| {
                     let res = bridge
                         .spawn(async move { add_friend(&state, &mid, via).await })
@@ -327,6 +342,14 @@ impl ProfileSheetView {
                         .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                         .and_then(|r| r);
                     let _ = this.update(cx, |view, cx| {
+                        if !is_current_profile_sheet(
+                            view.request_seq,
+                            seq,
+                            view.target.as_ref(),
+                            &expected_mid,
+                        ) {
+                            return;
+                        }
                         view.busy = false;
                         match res {
                             Ok(()) => {
@@ -350,6 +373,9 @@ impl ProfileSheetView {
     }
 
     fn run_set_blocked(&mut self, mid: String, blocked: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.confirm_block = false;
         if self.service.state.demo {
             if let Some(d) = &mut self.data {
@@ -365,6 +391,8 @@ impl ProfileSheetView {
             return;
         }
         self.busy = true;
+        let seq = self.request_seq;
+        let expected_mid = mid.clone();
         cx.notify();
         let state = self.service.state.clone();
         let bridge = self.bridge.clone();
@@ -375,6 +403,14 @@ impl ProfileSheetView {
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
+                if !is_current_profile_sheet(
+                    view.request_seq,
+                    seq,
+                    view.target.as_ref(),
+                    &expected_mid,
+                ) {
+                    return;
+                }
                 view.busy = false;
                 match res {
                     Ok(()) => {
@@ -769,5 +805,19 @@ mod tests {
         assert!(!show_stranger_warning(&sample(true, false, false)));
         assert!(!show_stranger_warning(&sample(false, true, false)));
         assert!(!show_stranger_warning(&sample(false, false, true)));
+    }
+
+    #[test]
+    fn profile_sheet_token_rejects_stale_or_mismatched_target() {
+        let target = ProfileTarget {
+            mid: "u_new".into(),
+            name: "New".into(),
+            picture: None,
+            via: None,
+        };
+        assert!(is_current_profile_sheet(5, 5, Some(&target), "u_new"));
+        assert!(!is_current_profile_sheet(5, 4, Some(&target), "u_new"));
+        assert!(!is_current_profile_sheet(5, 5, Some(&target), "u_old"));
+        assert!(!is_current_profile_sheet(5, 5, None, "u_new"));
     }
 }

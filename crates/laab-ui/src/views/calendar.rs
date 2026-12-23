@@ -177,6 +177,60 @@ impl EditorInputs {
     }
 }
 
+fn event_link_chat_id(chat_id: &str) -> Option<String> {
+    (!chat_id.is_empty() && !chat_id.starts_with("cal:")).then(|| chat_id.to_string())
+}
+
+fn apply_reload_if_current(
+    current_seq: u64,
+    captured_seq: u64,
+    loading: &mut bool,
+    calendars: &mut Vec<CalendarInfo>,
+    events: &mut Vec<CalendarEvent>,
+    error: &mut Option<String>,
+    result: Result<anyhow::Result<AllCalendars>, impl std::fmt::Display>,
+) -> bool {
+    if current_seq != captured_seq {
+        return false;
+    }
+    *loading = false;
+    match result {
+        Ok(Ok(data)) => {
+            if !data.calendars.is_empty() {
+                *calendars = data.calendars;
+            }
+            *events = data.events;
+            *error = None;
+        }
+        Ok(Err(err)) => *error = Some(err.to_string()),
+        Err(err) => *error = Some(format!("โหลดปฏิทินไม่สำเร็จ: {err}")),
+    }
+    true
+}
+
+fn apply_rsvp_outcome(
+    pane: &mut CalendarPane,
+    event_id: &str,
+    accept: bool,
+    result: Result<anyhow::Result<()>, impl std::fmt::Display>,
+) -> Result<(), String> {
+    match result {
+        Ok(Ok(())) => {
+            if let CalendarPane::Detail(cur) = pane
+                && cur.id == event_id
+            {
+                let status = if accept { "accepted" } else { "declined" };
+                for inv in cur.invitees.iter_mut().filter(|i| i.me) {
+                    inv.status = status;
+                }
+            }
+            Ok(())
+        }
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(err) => Err(format!("ตอบรับนัดไม่สำเร็จ: {err}")),
+    }
+}
+
 pub struct CalendarView {
     service: LaabService,
     bridge: TokioBridge,
@@ -197,6 +251,7 @@ pub struct CalendarView {
     pane: CalendarPane,
     form: Option<EventFormState>,
     editor_inputs: Option<EditorInputs>,
+    request_seq: u64,
 }
 
 impl CalendarView {
@@ -231,6 +286,7 @@ impl CalendarView {
             pane: CalendarPane::Month,
             form: None,
             editor_inputs: None,
+            request_seq: 0,
         };
         this.load_chat_names();
         this.reload(cx);
@@ -238,9 +294,15 @@ impl CalendarView {
     }
 
     pub fn set_payload(&mut self, payload: CalendarPayload, cx: &mut Context<Self>) {
+        let chat_changed = self.chat_id != payload.chat_id;
+        self.request_seq = self.request_seq.wrapping_add(1);
         self.chat_id = payload.chat_id;
         self.chat_name = payload.chat_name;
         self.theme_mode = payload.theme_mode;
+        if chat_changed {
+            self.calendars.clear();
+            self.events.clear();
+        }
         let day = payload
             .day
             .filter(|d| parse_day_key(d).is_some())
@@ -283,6 +345,8 @@ impl CalendarView {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        let seq = self.request_seq;
         if let Some(cached) = self.service.cached_calendar(&self.chat_id) {
             if !cached.calendars.is_empty() {
                 self.calendars = cached.calendars;
@@ -310,19 +374,17 @@ impl CalendarView {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = rx.await;
             let _ = this.update(cx, |this, cx| {
-                this.loading = false;
-                match result {
-                    Ok(Ok(data)) => {
-                        if !data.calendars.is_empty() {
-                            this.calendars = data.calendars;
-                        }
-                        this.events = data.events;
-                        this.error = None;
-                    }
-                    Ok(Err(err)) => this.error = Some(err.to_string()),
-                    Err(err) => this.error = Some(format!("โหลดปฏิทินไม่สำเร็จ: {err}")),
+                if apply_reload_if_current(
+                    this.request_seq,
+                    seq,
+                    &mut this.loading,
+                    &mut this.calendars,
+                    &mut this.events,
+                    &mut this.error,
+                    result,
+                ) {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -516,6 +578,7 @@ impl CalendarView {
         let Some(mine) = event.invitees.iter().find(|i| i.me) else {
             return;
         };
+        let event_id = event.id.clone();
         let updated_at = mine.updated_at;
         self.busy = true;
         let service = self.service.clone();
@@ -529,15 +592,9 @@ impl CalendarView {
             let result = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                if let Ok(Err(err)) = result {
-                    this.error = Some(err.to_string());
-                } else {
-                    if let CalendarPane::Detail(ref mut cur) = this.pane {
-                        for inv in cur.invitees.iter_mut().filter(|i| i.me) {
-                            inv.status = if accept { "accepted" } else { "declined" };
-                        }
-                    }
-                    this.reload(cx);
+                match apply_rsvp_outcome(&mut this.pane, &event_id, accept, result) {
+                    Ok(()) => this.reload(cx),
+                    Err(msg) => this.error = Some(msg),
                 }
                 cx.notify();
             });
@@ -1044,6 +1101,7 @@ impl CalendarView {
         }
         if !e.url.is_empty() {
             let url = e.url.clone();
+            let chat_id = event_link_chat_id(&e.chat_id);
             card = card.child(
                 div()
                     .flex()
@@ -1062,8 +1120,8 @@ impl CalendarView {
                             .text_color(theme.mention)
                             .cursor_pointer()
                             .hover(|h| h.underline())
-                            .on_click(move |_, _, _| {
-                                let _ = open::that(&url);
+                            .on_click(move |_, _, cx| {
+                                crate::liff_window::open_url(&url, chat_id.clone(), cx);
                             })
                             .child(e.url.clone()),
                     ),
@@ -1936,5 +1994,133 @@ impl Render for CalendarView {
                     .child(header_title),
             )
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laab_core::actions::CalendarInvitee;
+
+    fn sample_event(id: &str) -> CalendarEvent {
+        CalendarEvent {
+            id: id.into(),
+            chat_id: "c1".into(),
+            title: format!("Event {id}"),
+            start: 1_700_000_000_000,
+            end: 1_700_000_360_000,
+            all_day: false,
+            timezone: "Asia/Bangkok".into(),
+            location: String::new(),
+            description: String::new(),
+            url: String::new(),
+            creator: "me".into(),
+            reminders: Vec::new(),
+            recurrence: None,
+            overrides: Vec::new(),
+            editable: true,
+            updated_at: 1,
+            invitees: vec![CalendarInvitee {
+                mid: "me".into(),
+                status: "needsAction",
+                me: true,
+                updated_at: 1,
+            }],
+            color_id: 0,
+        }
+    }
+
+    #[test]
+    fn event_link_chat_id_omits_empty_and_personal_calendar_ids() {
+        assert_eq!(event_link_chat_id("c123"), Some("c123".into()));
+        assert_eq!(event_link_chat_id("cal:personal"), None);
+        assert_eq!(event_link_chat_id(""), None);
+        assert!(!crate::liff_window::is_safe_external_url(
+            r"\\server\share\payload.exe"
+        ));
+    }
+
+    #[test]
+    fn stale_reload_result_is_discarded() {
+        let mut loading = true;
+        let mut calendars = Vec::new();
+        let mut events = vec![sample_event("chat-b")];
+        let mut error = None;
+
+        let applied = apply_reload_if_current(
+            2,
+            1,
+            &mut loading,
+            &mut calendars,
+            &mut events,
+            &mut error,
+            Ok::<_, &str>(Ok(AllCalendars {
+                calendars: vec![CalendarInfo {
+                    chat_id: "c_old".into(),
+                    name: "Old".into(),
+                }],
+                events: vec![sample_event("chat-a")],
+            })),
+        );
+        assert!(!applied);
+        assert!(loading);
+        assert!(calendars.is_empty());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "chat-b");
+        assert!(error.is_none());
+
+        let applied = apply_reload_if_current(
+            2,
+            2,
+            &mut loading,
+            &mut calendars,
+            &mut events,
+            &mut error,
+            Ok::<_, &str>(Ok(AllCalendars {
+                calendars: Vec::new(),
+                events: vec![sample_event("chat-b-fresh")],
+            })),
+        );
+        assert!(applied);
+        assert!(!loading);
+        assert_eq!(events[0].id, "chat-b-fresh");
+    }
+
+    #[test]
+    fn rsvp_outcome_handles_bridge_err_and_checks_event_id() {
+        let mut pane = CalendarPane::Detail(sample_event("ev-1"));
+
+        // Bridge channel error must not flip invitee status to accepted.
+        let res = apply_rsvp_outcome(&mut pane, "ev-1", true, Err("channel closed"));
+        assert!(res.is_err());
+        if let CalendarPane::Detail(ev) = &pane {
+            assert_eq!(ev.invitees[0].status, "needsAction");
+        }
+
+        // Service error must not flip invitee status.
+        let res = apply_rsvp_outcome(
+            &mut pane,
+            "ev-1",
+            true,
+            Ok::<_, &str>(Err(anyhow::anyhow!("network down"))),
+        );
+        assert!(res.is_err());
+        if let CalendarPane::Detail(ev) = &pane {
+            assert_eq!(ev.invitees[0].status, "needsAction");
+        }
+
+        // Success for a different event must not mutate the currently viewed event.
+        let res = apply_rsvp_outcome(&mut pane, "ev-other", true, Ok::<_, &str>(Ok(())));
+        assert!(res.is_ok());
+        if let CalendarPane::Detail(ev) = &pane {
+            assert_eq!(ev.invitees[0].status, "needsAction");
+        }
+
+        // Success for the matching event updates the status.
+        let res = apply_rsvp_outcome(&mut pane, "ev-1", false, Ok::<_, &str>(Ok(())));
+        assert!(res.is_ok());
+        if let CalendarPane::Detail(ev) = &pane {
+            assert_eq!(ev.invitees[0].status, "declined");
+        }
     }
 }

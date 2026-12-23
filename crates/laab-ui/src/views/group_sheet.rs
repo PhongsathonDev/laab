@@ -75,6 +75,17 @@ pub fn can_create_group(name: &str, picked_count: usize) -> bool {
     !name.trim().is_empty() && picked_count > 0
 }
 
+/// Returns `true` when an async mutation callback still matches the open group sheet.
+fn is_current_group_sheet(
+    current_seq: u64,
+    captured_seq: u64,
+    mode: Option<&GroupSheetMode>,
+    expected_chat_id: &str,
+) -> bool {
+    current_seq == captured_seq
+        && matches!(mode, Some(GroupSheetMode::Members(c)) if c.id == expected_chat_id)
+}
+
 /// Modal view for group creation and member management.
 pub struct GroupSheetView {
     service: LaabService,
@@ -205,6 +216,7 @@ impl GroupSheetView {
         self.mode = None;
         self.members.clear();
         self.invitees.clear();
+        self.friends.clear();
         self.picked.clear();
         self.inviting = false;
         self.loading = false;
@@ -308,6 +320,7 @@ impl GroupSheetView {
         }
 
         self.busy = true;
+        let seq = self.request_seq;
         cx.notify();
         let state = self.service.state.clone();
         let bridge = self.bridge.clone();
@@ -318,6 +331,9 @@ impl GroupSheetView {
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
+                if view.request_seq != seq {
+                    return;
+                }
                 view.busy = false;
                 match res {
                     Ok(id) => {
@@ -355,10 +371,12 @@ impl GroupSheetView {
         }
 
         self.busy = true;
+        let seq = self.request_seq;
         cx.notify();
         let state = self.service.state.clone();
         let bridge = self.bridge.clone();
         let cid = chat.id.clone();
+        let expected_cid = chat.id.clone();
         let rename_to = next_name.clone();
         cx.spawn(async move |this, cx| {
             let res = bridge
@@ -367,6 +385,14 @@ impl GroupSheetView {
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
+                if !is_current_group_sheet(
+                    view.request_seq,
+                    seq,
+                    view.mode.as_ref(),
+                    &expected_cid,
+                ) {
+                    return;
+                }
                 view.busy = false;
                 match res {
                     Ok(()) => {
@@ -417,10 +443,12 @@ impl GroupSheetView {
         }
 
         self.busy = true;
+        let seq = self.request_seq;
         cx.notify();
         let state = self.service.state.clone();
         let bridge = self.bridge.clone();
         let cid = chat.id.clone();
+        let expected_cid = chat.id.clone();
         cx.spawn(async move |this, cx| {
             let res = bridge
                 .spawn(async move { invite_members(&state, &cid, &mids).await })
@@ -428,6 +456,14 @@ impl GroupSheetView {
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
+                if !is_current_group_sheet(
+                    view.request_seq,
+                    seq,
+                    view.mode.as_ref(),
+                    &expected_cid,
+                ) {
+                    return;
+                }
                 view.busy = false;
                 match res {
                     Ok(()) => {
@@ -450,6 +486,9 @@ impl GroupSheetView {
         let Some(GroupSheetMode::Members(chat)) = self.mode.clone() else {
             return;
         };
+        if self.busy {
+            return;
+        }
         self.confirm_remove = None;
         if self.service.state.demo {
             let mut all = self.members.clone();
@@ -463,10 +502,12 @@ impl GroupSheetView {
         }
 
         self.busy = true;
+        let seq = self.request_seq;
         cx.notify();
         let state = self.service.state.clone();
         let bridge = self.bridge.clone();
         let cid = chat.id.clone();
+        let expected_cid = chat.id.clone();
         let mid = member.mid;
         cx.spawn(async move |this, cx| {
             let res = bridge
@@ -475,6 +516,14 @@ impl GroupSheetView {
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
+                if !is_current_group_sheet(
+                    view.request_seq,
+                    seq,
+                    view.mode.as_ref(),
+                    &expected_cid,
+                ) {
+                    return;
+                }
                 view.busy = false;
                 match res {
                     Ok(()) => {
@@ -495,6 +544,9 @@ impl GroupSheetView {
         let Some(GroupSheetMode::Members(chat)) = self.mode.clone() else {
             return;
         };
+        if self.busy {
+            return;
+        }
         if self.service.state.demo {
             let mut all = self.members.clone();
             all.extend(self.invitees.iter().filter(|m| m.mid != mid).cloned());
@@ -506,10 +558,12 @@ impl GroupSheetView {
         }
 
         self.busy = true;
+        let seq = self.request_seq;
         cx.notify();
         let state = self.service.state.clone();
         let bridge = self.bridge.clone();
         let cid = chat.id.clone();
+        let expected_cid = chat.id.clone();
         cx.spawn(async move |this, cx| {
             let res = bridge
                 .spawn(async move { cancel_invitation(&state, &cid, &[mid]).await })
@@ -517,6 +571,14 @@ impl GroupSheetView {
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
+                if !is_current_group_sheet(
+                    view.request_seq,
+                    seq,
+                    view.mode.as_ref(),
+                    &expected_cid,
+                ) {
+                    return;
+                }
                 view.busy = false;
                 match res {
                     Ok(()) => {
@@ -539,25 +601,37 @@ impl GroupSheetView {
         let Some(GroupSheetMode::Members(chat)) = self.mode.clone() else {
             return;
         };
+        let seq = self.request_seq;
         let next = !chat.muted;
         let service = self.service.clone();
         let bridge = self.bridge.clone();
         let cid = chat.id.clone();
+        let expected_cid = chat.id.clone();
         cx.spawn(async move |this, cx| {
             let res = bridge
                 .spawn(async move { service.mute_chat(&cid, next).await })
                 .await
                 .map_err(|e| anyhow::anyhow!("task failed: {e}"))
                 .and_then(|r| r);
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(()) => {
-                    if let Some(GroupSheetMode::Members(c)) = &mut view.mode {
-                        c.muted = next;
-                    }
-                    cx.notify();
+            let _ = this.update(cx, |view, cx| {
+                if !is_current_group_sheet(
+                    view.request_seq,
+                    seq,
+                    view.mode.as_ref(),
+                    &expected_cid,
+                ) {
+                    return;
                 }
-                Err(err) => {
-                    cx.emit(GroupSheetEvent::Notice(err.to_string()));
+                match res {
+                    Ok(()) => {
+                        if let Some(GroupSheetMode::Members(c)) = &mut view.mode {
+                            c.muted = next;
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        cx.emit(GroupSheetEvent::Notice(err.to_string()));
+                    }
                 }
             });
         })
@@ -1298,5 +1372,23 @@ mod tests {
         assert!(!can_create_group("  ", 2));
         assert!(!can_create_group("กลุ่มใหม่", 0));
         assert!(can_create_group("กลุ่มใหม่", 1));
+    }
+
+    #[test]
+    fn group_sheet_token_rejects_stale_or_mismatched_chat() {
+        let mode = GroupSheetMode::Members(Box::new(Chat {
+            id: "c_new".into(),
+            ..Default::default()
+        }));
+        assert!(is_current_group_sheet(3, 3, Some(&mode), "c_new"));
+        assert!(!is_current_group_sheet(3, 2, Some(&mode), "c_new"));
+        assert!(!is_current_group_sheet(3, 3, Some(&mode), "c_old"));
+        assert!(!is_current_group_sheet(3, 3, None, "c_new"));
+        assert!(!is_current_group_sheet(
+            3,
+            3,
+            Some(&GroupSheetMode::Create),
+            "c_new"
+        ));
     }
 }
